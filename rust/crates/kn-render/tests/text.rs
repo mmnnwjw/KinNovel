@@ -311,7 +311,9 @@ fn fit_matches_prefix_measurement() {
                     if expected.is_empty() || store.measure(&candidate, &style) <= width { expected = candidate; break; }
                 }
             }
-            assert_eq!(store.fit(text, &style, width), expected, "{text:?}, {width}");
+            let (fitted, width_px) = store.fit_width(text, &style, width);
+            assert_eq!(fitted, expected, "{text:?}, {width}");
+            assert!((width_px - store.measure(&fitted, &style)).abs() < 1e-3, "{fitted:?}");
         }
     }
 }

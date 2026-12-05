@@ -477,7 +477,7 @@ impl TextEditor {
         let lw = (3.0 * m.scale).max(2.0);
         frame.line(cx - s, cy - s, cx + s, cy + s, lw, theme.muted);
         frame.line(cx - s, cy + s, cx + s, cy - s, lw, theme.muted);
-        hits.add(HitId(self.base + ID_CLEAR), cr);
+        hits.add(HitId(self.base + ID_CLEAR), cr).no_feedback();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -508,7 +508,7 @@ impl TextEditor {
             let r = Rect::new(x, area.y, w.max(1) as u32, area.h);
             let text = ink.fit(&c.text, size, (w - pad) as f32);
             ink.text_centered(frame, r, &text, size, theme.foreground);
-            hits.add(HitId(self.base + ID_CAND_BASE + shown as u32), r);
+            hits.add(HitId(self.base + ID_CAND_BASE + shown as u32), r).no_feedback();
             x += w;
             shown += 1;
             if shown as u32 >= ID_SPAN - ID_CAND_BASE {
@@ -524,14 +524,14 @@ impl TextEditor {
             let cx = (r.x + r.w as i32 / 2) as f32;
             frame.line(cx + s * 0.5, cy - s, cx - s * 0.5, cy, lw, theme.foreground);
             frame.line(cx - s * 0.5, cy, cx + s * 0.5, cy + s, lw, theme.foreground);
-            hits.add(HitId(self.base + ID_CAND_PREV), r);
+            hits.add(HitId(self.base + ID_CAND_PREV), r).no_feedback();
         }
         if self.cand_start + shown < cands.len() {
             let r = Rect::new(area.right() - arrow_w, area.y, arrow_w as u32, area.h);
             let cx = (r.x + r.w as i32 / 2) as f32;
             frame.line(cx - s * 0.5, cy - s, cx + s * 0.5, cy, lw, theme.foreground);
             frame.line(cx + s * 0.5, cy, cx - s * 0.5, cy + s, lw, theme.foreground);
-            hits.add(HitId(self.base + ID_CAND_NEXT), r);
+            hits.add(HitId(self.base + ID_CAND_NEXT), r).no_feedback();
         }
     }
 

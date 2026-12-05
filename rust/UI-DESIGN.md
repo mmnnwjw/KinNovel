@@ -114,15 +114,15 @@ Colours: day = white bg / black fg, `muted` 105 for secondary text, `mid` 170 fo
 All components draw immediately into the frame and register hits; they never keep state.
 
 - **header** `(title, status, back)` — `touch × 1.1` high, `light` fill, hairline below. Back = left square hit; status (time · battery) right-aligned `tiny`.
-- **tab_bar** `(tabs, active)` — bottom, `touch × 1.15` high, hairline above; active tab: black fill + white label; others: label only. No icons (font glyph coverage is unreliable).
-- **list_row** `(title, subtitle, meta, cover?)` — height `touch × 1.35` (`× 1.9` with cover). Title `body`, one line, ellipsis; subtitle `small muted`; meta right-aligned `small muted`; hairline separator inset by `margin`. Whole row is the hit target with press feedback.
+- **tab_bar** `(tabs, active)` — bottom, `touch × 1.15` high, `mid` hairline above; active tab: top foreground pill indicator bar + foreground label; inactive tabs: muted label. Press feedback inverts only the small top indicator bar. No icons (font glyph coverage is unreliable).
+- **list_row** `(title, subtitle, meta, cover?)` — height `touch × 1.35` (`× 1.9` with cover). Title `body`, one line, ellipsis; subtitle `small muted`; meta right-aligned `small muted`; hairline separator inset by `margin`. Whole row is the hit target; in Smooth mode, press feedback draws a left-margin accent bar instead of inverting the cover and text.
 - **list_row_cover_badged** (book rows; the web client's `BookCard.vue` cover badges) — a small rounded box filled with `light` grey before the title, `tiny` text: category short name, plus ` · Level N` (interior level if set, else reading level, like the web). Kept off the cover so it never hides the artwork.
 - **pager** `(page, pages)` — footer `touch` high: `‹ 上一页` · `n / m` · `下一页 ›` (text buttons, disabled at the ends). Swipe up = next page, swipe down = previous page. Page size = rows that fit; never partial rows.
 - **segmented** `(options, active)` — row of equal buttons, active = Primary, others = Secondary.
 - **card** — rounded rect, 2 px `foreground` border, `margin/2` padding. Used for "继续阅读" and the account card.
-- **button** — `Primary` (black fill) for the single main action of a screen, `Secondary` (outlined) for the rest, `Disabled` greyed.
+- **button** — `Primary` (`light` fill + bold `foreground` border, avoiding large solid black fills) for the single main action of a screen, `Secondary` (`background` fill + `muted` border) for the rest, `Disabled` (`mid` border + `muted` text).
 - **dialog** `(title, lines, buttons)` — modal card centred at 80 % width, 3 px border, white fill, buttons in a row at the bottom; taps outside are ignored (no accidental dismiss). Used for confirmations and errors.
-- **toast** `(text)` — inverted pill above the bottom edge, auto-hides after 2 s (needs a timer in `kn-ui`); never used for errors that need action.
+- **toast** `(text)` — `background` pill with bold `foreground` border above the bottom edge, auto-hides after 2 s (needs a timer in `kn-ui`); never used for errors that need action.
 - **states** — `loading` ("加载中…" centred, muted), `empty` (centred muted text + optional action button), `error` (message + 重试 Primary button).
 
 ## Refresh policy per interaction
@@ -131,10 +131,10 @@ All components draw immediately into the frame and register hits; they never kee
 |---|---|---|
 | Page turn in reader | `Turn` (REAGL full screen) | text everywhere, ghosting handled by REAGL + budget |
 | Page turn in comic reader | `Flash` + swipe animation (`request_flash_turn`, default `comic_page_flash`) or `Turn` + animation | large grey areas ghost badly under partial refresh; a page whose image is still decoding shows a note (`Ui`) and flashes (animated) when the image arrives; a prefetched next chapter opens in the same frame |
-| List page change / tab switch | `Ui` (GC16, up to 4 diff regions) + region flash where a solid dark block (old selected tab/chip, inverted row) turns back to background | partial refresh leaves dark blocks as ghosts; text-only changes never flash |
-| Press feedback | runtime (invert + A2 for small targets such as keys, DU for larger ones) | instant; KOReader uses `a2` only on the keyboard, `fast` elsewhere |
-| Toast show/hide, overlay menu | `Ui` | small rect |
-| Enter / leave a second-level page (Push / Back / Home) | day: `Ui` + ghost budget (a flash every ~3 screens; the tapped row's inversion gets a region flash); night: `Flash` | the old per-navigation flash was really fighting EPDC collisions (fixed in the display layer); white-on-black partials still ghost, so night keeps it |
+| List page change / tab switch | `Ui` (Smooth: `REAGL` on B&W REAGL devices, coalescing dense multi-band transitions into one pass; `GL16` on ColorSoft / non-REAGL; Classic: `GC16` + region flash on cleared dark blocks) | hardware Regal ghost compensation without flashing; non-solid-black UI controls avoid leaving block ghosts |
+| Press feedback | Smooth: small targets (`< 0.8%`) full invert + `A2`, full-width rows left accent bar + `A2`, medium/large buttons & cards bold border + `DU`; Classic: full invert + `A2`/`DU` | instant tactile feedback without burning covers/text or solid-black negatives onto e-ink |
+| Toast show/hide, overlay menu | `Ui` | small rect, outlined pill avoids solid-black ghosting |
+| Enter / leave a second-level page (Push / Back / Home) | Smooth: `Ui` (`REAGL` / `GL16`, coalesced); Classic day: `Ui` + ghost budget, night: `Flash` | avoids full flashes on UI transitions while keeping ghosting minimal |
 | Close the reader / comic menu | day `Ui`, night `Clean` (region flash) | thin button outlines ghost under night partials |
 | Night mode toggle, wake from sleep | `Flash` | full inversion |
 

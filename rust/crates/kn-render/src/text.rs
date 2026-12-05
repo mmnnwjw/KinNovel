@@ -194,40 +194,51 @@ impl FontStore {
         }
     }
 
+    fn char_advance(&self, style: &TextStyle, ch: char) -> f32 {
+        let font = self.pick_font(style.fonts, ch);
+        self.advance(font, ch, style.size_px)
+    }
+
     /// 整段宽度 = 逐字按回退链选字体后的 advance 之和。
     pub fn measure(&self, text: &str, style: &TextStyle) -> f32 {
+        if text.len() <= 24 {
+            return text.chars().map(|ch| self.char_advance(style, ch)).sum();
+        }
         let mut total = 0.0f32;
         // Per-call memo so repeated chars don't re-run cmap/fallback lookups.
-        let mut memo: HashMap<char, f32> = HashMap::new();
+        let mut memo: FxMap<char, f32> = FxMap::default();
         for ch in text.chars() {
-            let w = *memo.entry(ch).or_insert_with(|| {
-                let font = self.pick_font(&style.fonts, ch);
-                self.advance(font, ch, style.size_px)
-            });
+            let w = *memo.entry(ch).or_insert_with(|| self.char_advance(style, ch));
             total += w;
         }
         total
     }
 
-    /// 最长可容纳前缀 + 省略号。宽度按 measure 的顺序累加, 每个字符只查一次字体。
-    pub fn fit(&self, text: &str, style: &TextStyle, max_width: f32) -> String {
-        let mut memo = HashMap::new();
-        let mut prefixes = vec![(0, 0.0f32)];
-        let mut total = 0.0;
+    /// 最长可容纳前缀 + 省略号, 同时返回拟合后文字的测量宽度 (避免调用方再算一遍)。
+    pub fn fit_width(&self, text: &str, style: &TextStyle, max_width: f32) -> (String, f32) {
+        if text.is_empty() {
+            return (String::new(), 0.0);
+        }
+        let ellipsis = self.char_advance(style, '…');
+        let mut total = 0.0f32;
+        let mut cut = 0usize;
+        let mut cut_w = 0.0f32;
         for (i, ch) in text.char_indices() {
-            total += *memo.entry(ch).or_insert_with(|| self.advance(self.pick_font(&style.fonts, ch), ch, style.size_px));
-            prefixes.push((i + ch.len_utf8(), total));
-        }
-        if total <= max_width {
-            return text.to_string();
-        }
-        let ellipsis = self.measure("…", style);
-        for &(end, width) in prefixes.iter().rev().skip(1) {
-            if width + ellipsis <= max_width {
-                return format!("{}…", &text[..end]);
+            total += self.char_advance(style, ch);
+            if total + ellipsis <= max_width {
+                cut = i + ch.len_utf8();
+                cut_w = total;
+            }
+            if total > max_width {
+                return (format!("{}…", &text[..cut]), cut_w + ellipsis);
             }
         }
-        "…".to_string()
+        (text.to_string(), total)
+    }
+
+    /// 最长可容纳前缀 + 省略号。
+    pub fn fit(&self, text: &str, style: &TextStyle, max_width: f32) -> String {
+        self.fit_width(text, style, max_width).0
     }
 
     /// 字号对应的 ascent/descent/行高 (像素), 取链上第一个字体。
@@ -427,15 +438,25 @@ impl GlyphCache {
                     let w = placement.width as usize;
                     let h = placement.height as usize;
                     let mix = (amount * 256.0).round() as u32;
-                    (0..pixels.len()).map(|i| {
-                        let x = i % w;
-                        let y = i / w;
-                        let neighbor = if x == 0 || y == 0 || x + 1 == w || y + 1 == h { 0 } else {
-                            pixels[i - 1].min(pixels[i + 1]).min(pixels[i - w]).min(pixels[i + w]).min(pixels[i])
-                        };
-                        ((pixels[i] as u32 * (256 - mix) + neighbor as u32 * mix + 128) / 256) as u8
-                    }).collect()
-                } else { pixels };
+                    let keep = 256 - mix;
+                    let mut out = vec![0u8; pixels.len()];
+                    for y in 0..h {
+                        let row = y * w;
+                        for x in 0..w {
+                            let i = row + x;
+                            let p = pixels[i];
+                            let neighbor = if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                                0
+                            } else {
+                                pixels[i - 1].min(pixels[i + 1]).min(pixels[i - w]).min(pixels[i + w]).min(p)
+                            };
+                            out[i] = ((p as u32 * keep + neighbor as u32 * mix + 128) >> 8) as u8;
+                        }
+                    }
+                    out
+                } else {
+                    pixels
+                };
                 return GlyphEntry {
                     width: placement.width,
                     height: placement.height,

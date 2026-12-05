@@ -260,6 +260,8 @@ pub struct FbinkDisplay {
     epdc_wait: bool,
     /// 启动时关掉了 MTK 驱动的自动 REAGL, 退出时要恢复
     auto_reagl_off: bool,
+    /// `KN_REAGL_FULL=1`: MTK 上也让 REAGL 配 `UPDATE_MODE_FULL` (对比测试用, 默认 false 不改动现有 MTK 路径)
+    reagl_full: bool,
     /// 可以用硬件夜间模式 (MTK, 8 位灰度; KN_HW_NIGHT=0 关掉, 对比测试用)
     hw_night_ok: bool,
     /// 硬件夜间模式开着: 写入帧缓冲时反色 (驱动再反回来), 波形换成夜间版
@@ -361,6 +363,7 @@ impl FbinkDisplay {
             inflight: Vec::new(),
             epdc_wait: std::env::var_os("KN_EPDC_WAIT").is_none_or(|v| v != "0"),
             auto_reagl_off,
+            reagl_full: std::env::var_os("KN_REAGL_FULL").is_some_and(|v| v == "1"),
             hw_night_ok: is_mtk && bytes_per_pixel == 1 && std::env::var_os("KN_HW_NIGHT").is_none_or(|v| v != "0"),
             // 框架 (系统深色模式) 可能已经开着硬件反色; 退出时恢复成启动时的样子
             hw_night: state.inverted_grayscale != 0,
@@ -411,8 +414,9 @@ impl FbinkDisplay {
         }
         let wfm = self.map_waveform(req.waveform);
         // i.MX 机型的 REAGL 必须配 UPDATE_MODE_FULL (fbink.c: "REAGL should always be paired with FULL",
-        // 由调用方负责; KOReader 同样处理), REAGL 的 FULL 不闪。MTK 上 REAGL + PARTIAL 已实测正常, 保持不变。
-        (wfm, req.flash || (wfm == WFM_REAGL && !self.info.is_mtk))
+        // 由调用方负责; KOReader 同样处理), REAGL 的 FULL 不闪。MTK 上 REAGL + PARTIAL 已实测正常, 保持不变
+        // (可通过 `KN_REAGL_FULL=1` 开关对比测试)。
+        (wfm, req.flash || (wfm == WFM_REAGL && (!self.info.is_mtk || self.reagl_full)))
     }
 
     /// 等待 `marker`, 返回后移出进行中列表; 失败记录返回码, 不将其当作完成证明。

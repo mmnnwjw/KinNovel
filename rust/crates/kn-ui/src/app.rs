@@ -88,9 +88,13 @@ pub trait App: Sized + 'static {
         UiRefreshMode::Smooth
     }
     /// 应用锁屏尚未验证时禁用全局角落操作。
-    fn shortcuts_enabled(&self) -> bool { true }
+    fn shortcuts_enabled(&self) -> bool {
+        true
+    }
     /// 左上角长按: 保存当前逻辑画面 (不含按下反馈)。
-    fn screenshot(&mut self, _frame: &Bitmap) -> Option<String> { None }
+    fn screenshot(&mut self, _frame: &Bitmap) -> Option<String> {
+        None
+    }
     /// 全局操作提示, 由运行时按时收起, 不切换页面。
     fn draw_toast(&self, _frame: &mut Bitmap, _fonts: &FontStore, _glyphs: &mut GlyphCache, _text: &str) {}
     /// 每分钟时钟走动时调用 (顶栏时间/电量), 返回是否需要重绘。
@@ -556,10 +560,19 @@ impl<A: App> Stack<A> {
     /// 两端都在角落才消费长按, 不影响普通点按、滑动和其它区域的长按。
     fn shortcut(&mut self, rt: &mut Runtime<A>, event: &InputEvent, frame: &Bitmap) -> bool {
         let InputEvent::Gesture(g) = event else { return false };
-        if g.kind != GestureKind::Long || !rt.app.shortcuts_enabled() { return false; }
+        if g.kind != GestureKind::Long || !rt.app.shortcuts_enabled() {
+            return false;
+        }
         let side = frame.width().min(frame.height()) / 12;
-        let corners = [Rect::new(0, 0, side, side), Rect::new((frame.width() - side) as i32, (frame.height() - side) as i32, side, side)];
-        let Some(corner) = corners.iter().position(|r| r.contains(Point { x: g.start.0, y: g.start.1 }) && r.contains(Point { x: g.end.0, y: g.end.1 })) else { return false };
+        let corners = [
+            Rect::new(0, 0, side, side),
+            Rect::new((frame.width() - side) as i32, (frame.height() - side) as i32, side, side),
+        ];
+        let Some(corner) = corners.iter().position(|r| {
+            r.contains(Point { x: g.start.0, y: g.start.1 }) && r.contains(Point { x: g.end.0, y: g.end.1 })
+        }) else {
+            return false;
+        };
         if corner == 0 {
             if let Some(text) = rt.app.screenshot(frame) {
                 rt.toast = Some((text, std::time::Instant::now() + Duration::from_secs(2)));
@@ -704,7 +717,9 @@ impl<A: App> Runtime<A> {
     }
 
     fn draw_toast(&mut self, frame: &mut Bitmap) {
-        if !self.app.shortcuts_enabled() { self.toast = None; }
+        if !self.app.shortcuts_enabled() {
+            self.toast = None;
+        }
         if let Some((text, _)) = &self.toast {
             self.app.draw_toast(frame, &self.fonts, &mut self.glyphs, text);
         }
@@ -919,7 +934,9 @@ impl<A: App> Headless<A> {
     /// 先渲染一次当前页 (与设备上一致: 用户点的是屏幕上最新的画面, 命中区域随渲染登记)。
     pub fn input(&mut self, event: &InputEvent) -> bool {
         let (frame, _) = self.frame();
-        if self.stack.shortcut(&mut self.rt, event, &frame) { return true; }
+        if self.stack.shortcut(&mut self.rt, event, &frame) {
+            return true;
+        }
         let top = self.stack.top();
         let instance = top.instance;
         let transition = top.page.on_input(&mut self.rt.cx(instance), event);
