@@ -143,7 +143,8 @@ impl App for KinNovel {
 
     fn draw_toast(&self, frame: &mut kn_render::Bitmap, fonts: &FontStore, glyphs: &mut kn_render::GlyphCache, text: &str) {
         let mut ink = kn_ui::widgets::Ink { fonts, glyphs, chain: &self.ui_fonts };
-        kn_ui::widgets::toast(&mut ink, frame, &self.theme(), &self.metrics, text, frame.height() as i32 - self.metrics.margin as i32);
+        let bottom = frame.height() as i32 - self.metrics.tab_bar_h() as i32 - self.metrics.margin as i32 / 2;
+        kn_ui::widgets::toast(&mut ink, frame, &self.theme(), &self.metrics, text, bottom);
     }
 
     /// 有令牌就不动; 没有令牌但保存了账号时, 后台登录。走任务池: 账号被拒时结果送回 UI 线程,
@@ -485,6 +486,28 @@ fn main() {
     run_device(StartMode::from_args(&args));
 }
 
+/// 默认普通 UI 波形: 黑白 REAGL 机型走 REAGL (硬件残影抑制、无闪屏、不降级为 DU);
+/// 彩屏 (ColorSoft) 与不支持 REAGL 的旧机型用 GL16 (避免 CFA 下 AUTO 选出局部闪刷或 GLR16 警告)。
+fn default_ui_waveform(info: &kn_platform::DeviceInfo) -> kn_platform::Waveform {
+    if info.supports_reagl && info.bytes_per_pixel == 1 {
+        kn_platform::Waveform::Reagl
+    } else {
+        kn_platform::Waveform::Gl16
+    }
+}
+
+/// 允许通过 `KN_UI_WFM=reagl|auto|gl16|gc16` 在设备上做对比测试, 未设置或无效时回退默认策略。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ui_waveform_for(info: &kn_platform::DeviceInfo) -> kn_platform::Waveform {
+    match std::env::var("KN_UI_WFM").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("reagl") => kn_platform::Waveform::Reagl,
+        Some("auto") => kn_platform::Waveform::Auto,
+        Some("gl16") => kn_platform::Waveform::Gl16,
+        Some("gc16") => kn_platform::Waveform::Gc16,
+        _ => default_ui_waveform(info),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn run_device(start: StartMode) {
     use kn_platform::{Display, FbinkDisplay, GestureConfig, InputReader, PowerMonitor};
@@ -539,7 +562,7 @@ fn run_device(start: StartMode) {
     let ui_fonts = load_ui_fonts(&mut fonts, &config);
     let policy = RefreshPolicy {
         supports_reagl: info.supports_reagl,
-        ui_waveform: if info.is_mtk && info.bytes_per_pixel == 1 { kn_platform::Waveform::Auto } else { kn_platform::Waveform::Gc16 },
+        ui_waveform: ui_waveform_for(&info),
         ui_mode: config.ui_refresh_mode(),
         full_refresh_every: config.float("full_refresh_every", 6.0) as f32,
         flash_every_turn: config.bool("page_flash", false),
@@ -588,4 +611,24 @@ fn run_device(start: StartMode) {
 #[cfg(not(target_os = "linux"))]
 fn run_device(_start: StartMode) {
     eprintln!("只能在 Kindle 上运行; 主机请用 --preview out.pgm");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kn_platform::{DeviceInfo, Waveform};
+
+    #[test]
+    fn default_ui_waveform_selects_reagl_for_bw_reagl_and_gl16_for_color_or_legacy() {
+        let base = DeviceInfo { bytes_per_pixel: 1, supports_reagl: true, ..DeviceInfo::default() };
+        // MTK 黑白机型 (PW5/PW6/Scribe/Basic4/5)
+        assert_eq!(default_ui_waveform(&DeviceInfo { is_mtk: true, ..base.clone() }), Waveform::Reagl);
+        // i.MX REAGL 黑白机型 (PW2/PW3/PW4/Voyage/Oasis)
+        assert_eq!(default_ui_waveform(&DeviceInfo { is_mtk: false, ..base.clone() }), Waveform::Reagl);
+        // MTK ColorSoft (24/32 bpp)
+        assert_eq!(default_ui_waveform(&DeviceInfo { is_mtk: true, bytes_per_pixel: 3, ..base.clone() }), Waveform::Gl16);
+        assert_eq!(default_ui_waveform(&DeviceInfo { is_mtk: true, bytes_per_pixel: 4, ..base.clone() }), Waveform::Gl16);
+        // 不支持 REAGL 的旧机型 (Touch / PW1)
+        assert_eq!(default_ui_waveform(&DeviceInfo { supports_reagl: false, ..base }), Waveform::Gl16);
+    }
 }

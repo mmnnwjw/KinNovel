@@ -1169,15 +1169,15 @@ impl ReaderPage {
         let title = ink.fit(&title, m.title, (w as i32 - 4 * bar_h - 2 * m.margin as i32).max(0) as f32);
         let bar = widgets::header(&mut ink, frame, &theme, &m, &title, "", true, true);
         frame.fill_rect(Rect::new(0, bar.bottom(), w, 2), theme.foreground);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
-        cx.hits.add(HIT_HOME, Rect::new(w as i32 - bar.h as i32, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
+        cx.hits.add(HIT_HOME, Rect::new(w as i32 - bar.h as i32, 0, bar.h, bar.h)).no_feedback();
         if matches!(self.status, Status::Ready) {
             let mark = Rect::new(w as i32 - 2 * bar.h as i32, 0, bar.h, bar.h);
             let icon_h = (bar.h as f32 * 0.46) as u32;
             let icon_w = (icon_h as f32 * 0.68) as u32;
             let icon = Rect::new(mark.x + (mark.w - icon_w) as i32 / 2, (bar.h - icon_h) as i32 / 2, icon_w, icon_h);
             ribbon(frame, icon, self.bookmark_on_page().is_some(), (4.0 * m.scale).max(3.0), theme.foreground);
-            cx.hits.add(HIT_BOOKMARK, mark);
+            cx.hits.add(HIT_BOOKMARK, mark).no_feedback();
         }
         let light_bottom = super::light::draw(&mut ink, frame, cx.hits, &theme, &m, &cx.app.light, w, bar.bottom() + 2);
         self.chrome_rects = vec![Rect::new(0, 0, w, light_bottom as u32)];

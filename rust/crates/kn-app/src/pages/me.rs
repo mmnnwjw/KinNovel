@@ -21,6 +21,9 @@ const HIT_RETRY: HitId = HitId(71);
 const HIT_CHECK_UPDATE: HitId = HitId(72);
 const HIT_LOGIN: HitId = HitId(73);
 const HIT_LOGOUT: HitId = HitId(74);
+const HIT_ACCOUNT_DETAIL: HitId = HitId(75);
+const HIT_PREV: HitId = HitId(76);
+const HIT_NEXT: HitId = HitId(77);
 const HIT_DIALOG_LOGOUT: HitId = HitId(62);
 const HIT_OPEN_UPDATE: HitId = HitId(63);
 const TOAST_TOKEN: u32 = 1;
@@ -29,6 +32,8 @@ const TOAST_TOKEN: u32 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Notifications,
+    DirectMessages,
+    Forum,
     Announcements,
     Shop,
     Stats,
@@ -42,6 +47,8 @@ impl Row {
     fn label(self) -> &'static str {
         match self {
             Row::Notifications => "消息通知",
+            Row::DirectMessages => "站内私信",
+            Row::Forum => "社区论坛",
             Row::Announcements => "公告",
             Row::Shop => "积分商城",
             Row::Stats => "阅读统计",
@@ -56,9 +63,9 @@ impl Row {
 fn rows(logged_in: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     if logged_in {
-        rows.extend([Row::Notifications, Row::Shop]);
+        rows.extend([Row::Notifications, Row::DirectMessages, Row::Shop]);
     }
-    rows.extend([Row::Announcements, Row::Stats, Row::Settings, Row::Storage, Row::About, Row::Exit]);
+    rows.extend([Row::Forum, Row::Announcements, Row::Stats, Row::Settings, Row::Storage, Row::About, Row::Exit]);
     rows
 }
 
@@ -79,6 +86,7 @@ pub struct MePage {
     info: Option<Result<MyInfo, String>>,
     info_loading: bool,
     signing_in: bool,
+    list_page: usize,
     toast: Option<String>,
     /// 关于对话框里的手动检查: None = 没查过, Some(None) = 进行中, Some(Some(结果))
     update_check: Option<Option<Result<String, String>>>,
@@ -148,15 +156,17 @@ impl Page<KinNovel> for MePage {
             let left = Rect::new(card.x + pad, card.y + row_h, (out.x - gap - card.x - pad).max(0) as u32, m.touch);
             match &self.info {
                 Some(Ok(info)) => {
-                    let title = format!("{} · Lv.{}", info.user_name, info.level);
-                    ink.text(frame, side + pad, card.y + (row_h - (m.body * 1.25) as i32) / 2, &title, m.body, theme.foreground);
-                    let meta = format!("金币 {} · 连续签到 {} 天", info.coin, info.sign_streak);
+                    let meta = format!("金币 {} · 连续签到 {} 天 ›", info.coin, info.sign_streak);
                     let nw = ink.width(&meta, m.small).ceil() as i32;
                     ink.text(frame, card.right() - pad - nw, card.y + (row_h - (m.small * 1.25) as i32) / 2, &meta, m.small, theme.muted);
-                    let signed = info.today_signed || self.signing_in;
-                    let label = if info.today_signed { "今日已签到" } else if self.signing_in { "签到中…" } else { "每日签到" };
-                    widgets::button(&mut ink, frame, &theme, &m, left, label, if signed { ButtonStyle::Disabled } else { ButtonStyle::Primary });
-                    cx.hits.add(HIT_SIGN_IN, left).rounded(m.radius).enabled(!signed);
+                    let title_max = (card.w as i32 - 2 * pad - nw - gap).max(0) as f32;
+                    let title = ink.fit(&format!("{} · Lv.{}", info.user_name, info.level), m.body, title_max);
+                    ink.text(frame, side + pad, card.y + (row_h - (m.body * 1.25) as i32) / 2, &title, m.body, theme.foreground);
+                    cx.hits.add(HIT_ACCOUNT_DETAIL, Rect::new(card.x, card.y, card.w, row_h as u32)).no_feedback();
+                    let label = if info.today_signed { "签到日历" } else if self.signing_in { "签到中…" } else { "每日签到" };
+                    let style = if self.signing_in { ButtonStyle::Disabled } else if info.today_signed { ButtonStyle::Secondary } else { ButtonStyle::Primary };
+                    widgets::button(&mut ink, frame, &theme, &m, left, label, style);
+                    cx.hits.add(HIT_SIGN_IN, left).rounded(m.radius).enabled(!self.signing_in);
                 }
                 Some(Err(e)) if !self.info_loading => {
                     let text = ink.fit(&format!("获取账号信息失败: {e}"), m.small, (card.w as i32 - 2 * pad) as f32);
@@ -172,22 +182,41 @@ impl Page<KinNovel> for MePage {
         }
         y = card.bottom() + m.margin as i32 / 3;
 
-        // 入口列表
-        // 入口较多 (登录后 8 行), 行高比普通列表略小, 仍 ≥ 1 个触摸单位
-        let entry_h = (m.touch as f32 * 1.12) as i32;
-        for (i, row) in rows(logged_in).into_iter().enumerate() {
-            if y + entry_h > tabs_top {
+        // 入口列表: 自适应压缩行高 (不低于 touch), 仍放不下时带分页确保「退出」可见
+        let all_rows = rows(logged_in);
+        let avail = (tabs_top - y).max(1);
+        let fits_without_pager = all_rows.len() as i32 * m.touch as i32 <= avail;
+        let (list_bottom, entry_h, per_page, pages) = if fits_without_pager {
+            let eh = (avail / all_rows.len() as i32).min((m.touch as f32 * 1.12) as i32).max(m.touch as i32);
+            (tabs_top, eh, all_rows.len(), 1usize)
+        } else {
+            let lb = tabs_top - m.pager_h() as i32;
+            let eh = (m.touch as f32 * 1.05) as i32;
+            let per = ((lb - y) / eh).max(1) as usize;
+            (lb, eh, per, all_rows.len().div_ceil(per).max(1))
+        };
+        self.list_page = self.list_page.min(pages - 1);
+        let (unread, unread_dm) = self.info.as_ref().and_then(|r| r.as_ref().ok()).map_or((0, 0), |i| (i.unread_notifications, i.unread_direct_messages));
+        for (row_idx, (i, row)) in all_rows.iter().copied().enumerate().skip(self.list_page * per_page).take(per_page).enumerate() {
+            if y + entry_h > list_bottom {
                 break;
             }
             let meta = match (row, crate::update::available()) {
+                (Row::Notifications, _) if unread > 0 => format!("{unread} 条未读"),
+                (Row::DirectMessages, _) if unread_dm > 0 => format!("{unread_dm} 条未读"),
                 (Row::About, Some(v)) => format!("有新版本 {v}"),
                 (Row::About, None) => env!("CARGO_PKG_VERSION").to_string(),
                 _ => String::new(),
             };
+            let _ = row_idx;
             let r = Rect::new(0, y, cx.width, entry_h as u32);
             widgets::list_row(&mut ink, frame, &theme, &m, r, row.label(), "", &meta);
             cx.hits.add(HitId(ROW_BASE + i as u32), r);
             y += entry_h;
+        }
+        if pages > 1 {
+            let pr = Rect::new(0, list_bottom, cx.width, m.pager_h());
+            widgets::pager(&mut ink, frame, cx.hits, &theme, &m, pr, self.list_page, pages, HIT_PREV, HIT_NEXT);
         }
 
         match self.dialog {
@@ -236,8 +265,18 @@ impl Page<KinNovel> for MePage {
         }
     }
 
-    fn enter(&mut self, cx: &mut Cx<KinNovel>, _returning: bool) {
-        if logged_in(cx) && self.info.is_none() && !self.info_loading {
+    fn enter(&mut self, cx: &mut Cx<KinNovel>, returning: bool) {
+        if !logged_in(cx) {
+            return;
+        }
+        if returning {
+            if let Some(info) = &cx.app.my_info {
+                self.info = Some(Ok(info.clone()));
+            } else {
+                self.info = None;
+            }
+        }
+        if self.info.is_none() && !self.info_loading {
             // 先显示上次的信息 (切换标签页时不再闪一下「正在获取」), 后台刷新
             self.info = cx.app.my_info.clone().map(Ok);
             self.load_info(cx);
@@ -333,6 +372,8 @@ impl Page<KinNovel> for MePage {
                 Some(Row::Stats) => return Transition::Push(Box::new(super::stats::StatsPage::default())),
                 Some(Row::Storage) => return Transition::Push(Box::new(super::storage::StoragePage::default())),
                 Some(Row::Notifications) => return Transition::Push(Box::new(super::notify::NotificationsPage::new())),
+                Some(Row::DirectMessages) => return Transition::Push(Box::new(super::dm::DmListPage::new())),
+                Some(Row::Forum) => return Transition::Push(Box::new(super::forum::ForumPage::new())),
                 Some(Row::Announcements) => return Transition::Push(Box::new(super::announce::AnnouncementsPage::new())),
                 Some(Row::Shop) => return Transition::Push(Box::new(super::shop::ShopPage::new())),
                 Some(&row @ (Row::About | Row::Exit)) => {
@@ -341,6 +382,15 @@ impl Page<KinNovel> for MePage {
                 }
                 None => {}
             },
+            HIT_PREV => {
+                self.list_page = self.list_page.saturating_sub(1);
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            HIT_NEXT => {
+                self.list_page += 1;
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            HIT_ACCOUNT_DETAIL => return Transition::Push(Box::new(super::checkin::CheckInPage::new())),
             HIT_LOGIN => return Transition::Push(Box::new(super::login::LoginPage::new())),
             HIT_LOGOUT => {
                 self.dialog = Some(Dialog::Logout);
@@ -351,7 +401,10 @@ impl Page<KinNovel> for MePage {
                 cx.request_redraw(RefreshHint::Ui);
             }
             HIT_SIGN_IN => {
-                if !self.signing_in && !matches!(&self.info, Some(Ok(info)) if info.today_signed) {
+                if matches!(&self.info, Some(Ok(info)) if info.today_signed) {
+                    return Transition::Push(Box::new(super::checkin::CheckInPage::new()));
+                }
+                if !self.signing_in {
                     self.signing_in = true;
                     let net = cx.app.net();
                     cx.spawn(move || SignInDone(api::sign_in(net.as_ref())));

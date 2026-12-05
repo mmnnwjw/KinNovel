@@ -39,7 +39,7 @@ impl Page<KinNovel> for StatsPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "阅读统计", &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let side = m.margin as i32;
         let inner_w = cx.width as i32 - 2 * side;
         let now = store::unix_now();

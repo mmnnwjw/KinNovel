@@ -166,7 +166,7 @@ impl Page<KinNovel> for LoginPage {
         let back = !self.welcome || self.focus.is_some();
         let bar = widgets::header(&mut ink, frame, &theme, &m, if self.welcome { "欢迎" } else { "登录" }, &super::status_text(), back, false);
         if back {
-            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         }
         let side = m.margin as i32;
         let width = cx.width as i32 - 2 * side;

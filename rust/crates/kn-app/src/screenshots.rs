@@ -7,18 +7,19 @@ use kn_render::Bitmap;
 
 use crate::store::Paths;
 
+fn write_png(file: std::fs::File, frame: &Bitmap) -> io::Result<()> {
+    let mut output = BufWriter::new(file);
+    frame.write_png(&mut output).map_err(io::Error::other)?;
+    output.flush()
+}
+
 fn save(paths: &Paths, frame: &Bitmap) -> io::Result<PathBuf> {
     let dir = paths.app_dir.join("screenshots");
     std::fs::create_dir_all(&dir)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let path = dir.join(format!("screenshot-{stamp}.png"));
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    let result = (|| {
-        let mut output = BufWriter::new(file);
-        frame.write_png(&mut output).map_err(io::Error::other)?;
-        output.flush()
-    })();
-    if let Err(e) = result {
+    if let Err(e) = write_png(file, frame) {
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }

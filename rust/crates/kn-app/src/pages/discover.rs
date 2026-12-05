@@ -13,8 +13,9 @@ use kn_ui::{Cx, HitId, Page, PageId, RefreshHint, Transition};
 
 use super::book::BookDetailPage;
 use super::search::SearchPage;
+use super::series::SeriesPage;
 use super::Tab;
-use crate::api::{self, BookItem, Category, ListPage};
+use crate::api::{self, BookItem, Category, ListPage, SeriesItem, SeriesListPage};
 use crate::covers::CoverCache;
 use crate::KinNovel;
 
@@ -26,9 +27,10 @@ enum Sub {
     Comic,
 }
 
-const SUB_OPTIONS: [(Sub, &str); 4] = [(Sub::Latest, "最新"), (Sub::Rank, "排行"), (Sub::Category, "分类"), (Sub::Comic, "漫画")];
+const SUB_OPTIONS: [(Sub, &str); 4] = [(Sub::Latest, "小说"), (Sub::Rank, "排行"), (Sub::Category, "分类"), (Sub::Comic, "漫画")];
 const RANK_OPTIONS: [(i64, &str); 3] = [(1, "日榜"), (7, "周榜"), (31, "月榜")];
-/// 漫画排序 (`GetComicList` 的 `Order`)
+/// 小说 / 漫画排序 (`Order`)
+const NOVEL_ORDERS: [(&str, &str); 3] = [("latest", "最近更新"), ("new", "上架时间"), ("view", "总点击")];
 const COMIC_ORDERS: [(&str, &str); 3] = [("latest", "最近更新"), ("new", "上架时间"), ("view", "总点击量")];
 
 enum Fetch<T> {
@@ -50,6 +52,8 @@ impl<T> Fetch<T> {
 const SEG_SUB_BASE: u32 = 10;
 const SEG_RANK_BASE: u32 = 20;
 const SEG_ORDER_BASE: u32 = 30;
+const SEG_NOVEL_ORDER_BASE: u32 = 40;
+const SEG_NOVEL_VIEW_BASE: u32 = 50;
 const HIT_PREV: HitId = HitId(2);
 const HIT_NEXT: HitId = HitId(3);
 const HIT_RETRY: HitId = HitId(4);
@@ -57,7 +61,8 @@ const HIT_BACK_CATEGORY: HitId = HitId(5);
 const HIT_SEARCH: HitId = HitId(6);
 const ROW_BASE: u32 = 1000;
 
-struct LatestLoaded(i64, Result<ListPage, String>);
+struct LatestLoaded(&'static str, i64, Result<ListPage, String>);
+struct SeriesLoaded(&'static str, i64, Result<SeriesListPage, String>);
 struct RankLoaded(i64, Result<Vec<BookItem>, String>);
 struct CategoriesLoaded(Result<Vec<Category>, String>);
 struct CategoryListLoaded(i64, i64, Result<ListPage, String>);
@@ -65,8 +70,12 @@ struct ComicLoaded(&'static str, i64, Result<ListPage, String>);
 
 pub struct DiscoverPage {
     sub: Sub,
+    novel_order: &'static str,
+    novel_series: bool,
     latest: Fetch<ListPage>,
     latest_page: i64,
+    series: Fetch<SeriesListPage>,
+    series_page: i64,
     rank_kind: i64,
     rank: Fetch<Vec<BookItem>>,
     rank_page: usize,
@@ -84,8 +93,12 @@ impl Default for DiscoverPage {
     fn default() -> Self {
         DiscoverPage {
             sub: Sub::Latest,
+            novel_order: "latest",
+            novel_series: false,
             latest: Fetch::Loading,
             latest_page: 1,
+            series: Fetch::Loading,
+            series_page: 1,
             rank_kind: 1,
             rank: Fetch::Loading,
             rank_page: 0,
@@ -125,7 +138,7 @@ fn geometry(cx: &Cx<KinNovel>, sub: Sub) -> Geometry {
     let tabs_top = cx.height as i32 - m.tab_bar_h() as i32;
     let seg_rect = Rect::new(side, m.header_h() as i32 + m.margin as i32 / 3, cx.width - 2 * m.margin, seg_h);
     let mut y = seg_rect.bottom() + m.margin as i32 / 3;
-    let rank_rect = matches!(sub, Sub::Rank | Sub::Comic).then(|| {
+    let rank_rect = matches!(sub, Sub::Latest | Sub::Rank | Sub::Comic).then(|| {
         let r = Rect::new(side, y, cx.width - 2 * m.margin, seg_h);
         y = r.bottom() + m.margin as i32 / 3;
         r
@@ -155,8 +168,23 @@ impl DiscoverPage {
         self.latest_page = page;
         let net = cx.app.net();
         let size = per_page(cx, Sub::Latest) as i64;
+        let order = self.novel_order;
         let filters = api::Filters::from_config(&cx.app.config);
-        cx.spawn_droppable(move || LatestLoaded(page, api::load_book_list(net.as_ref(), page, size.max(1), None, filters)));
+        cx.spawn_droppable(move || LatestLoaded(order, page, api::load_book_list_ordered(net.as_ref(), page, size.max(1), None, order, filters)));
+    }
+
+    fn load_series(&mut self, cx: &mut Cx<KinNovel>, page: i64) {
+        if !online(cx) {
+            self.series = Fetch::Offline;
+            return;
+        }
+        self.series = Fetch::Loading;
+        self.series_page = page;
+        let net = cx.app.net();
+        let size = per_page(cx, Sub::Latest) as i64;
+        let order = self.novel_order;
+        let filters = api::Filters::from_config(&cx.app.config);
+        cx.spawn_droppable(move || SeriesLoaded(order, page, api::load_series_list(net.as_ref(), page, size.max(1), order, filters)));
     }
 
     fn load_rank(&mut self, cx: &mut Cx<KinNovel>, days: i64) {
@@ -216,8 +244,12 @@ impl DiscoverPage {
         self.sub = sub;
         match sub {
             Sub::Latest => {
-                if matches!(self.latest, Fetch::Loading) || !matches!(self.latest, Fetch::Ready(_)) {
-                    self.load_latest(cx, 1);
+                if self.novel_series {
+                    if !matches!(self.series, Fetch::Ready(_)) {
+                        self.load_series(cx, self.series_page.max(1));
+                    }
+                } else if !matches!(self.latest, Fetch::Ready(_)) {
+                    self.load_latest(cx, self.latest_page.max(1));
                 }
             }
             Sub::Rank => {
@@ -259,14 +291,33 @@ impl DiscoverPage {
         }
     }
 
-    /// 为即将绘制的书目预取封面 (必须在创建 `Ink` 之前调用, 见模块顶部说明)。
-    fn request_covers(&mut self, cx: &Cx<KinNovel>, items: &[BookItem]) {
+    fn draw_series(&self, ink: &mut Ink, frame: &mut Bitmap, theme: &kn_ui::Theme, m: &widgets::Metrics, hits: &mut kn_ui::Hits, width: u32, area: Rect, items: &[SeriesItem]) {
+        let row_h = m.row_h_cover();
+        for (row, item) in items.iter().enumerate() {
+            let r = Rect::new(0, area.y + row as i32 * row_h as i32, width, row_h);
+            if r.bottom() > area.bottom() {
+                break;
+            }
+            let cover_rect = widgets::cover_slot(m, r);
+            let img = self.covers.get(&item.cover, cover_rect.w, cover_rect.h);
+            widgets::list_row_cover(ink, frame, theme, m, r, img, &item.name, &format!("共 {} 卷", item.count), &item.last_update);
+            hits.add(HitId(ROW_BASE + row as u32), r);
+        }
+    }
+
+    fn request_cover_urls(&mut self, cx: &Cx<KinNovel>, urls: &[String]) {
         let m = cx.app.metrics;
         let row_h = m.row_h_cover();
         let dummy = widgets::cover_slot(&m, Rect::new(0, 0, cx.width, row_h));
-        for book in items {
-            self.covers.request(cx, &book.cover, dummy.w, dummy.h);
+        for url in urls {
+            self.covers.request(cx, url, dummy.w, dummy.h);
         }
+    }
+
+    /// 为即将绘制的书目预取封面 (必须在创建 `Ink` 之前调用, 见模块顶部说明)。
+    fn request_covers(&mut self, cx: &Cx<KinNovel>, items: &[BookItem]) {
+        let urls: Vec<String> = items.iter().map(|b| b.cover.clone()).collect();
+        self.request_cover_urls(cx, &urls);
     }
 }
 
@@ -292,8 +343,21 @@ impl Page<KinNovel> for DiscoverPage {
         };
         let msg = match msg.downcast::<LatestLoaded>() {
             Ok(l) => {
-                if l.0 == self.latest_page {
-                    self.latest = match l.1 {
+                if l.0 == self.novel_order && l.1 == self.latest_page {
+                    self.latest = match l.2 {
+                        Ok(p) => Fetch::Ready(p),
+                        Err(e) => Fetch::Error(e),
+                    };
+                    cx.request_redraw(RefreshHint::Ui);
+                }
+                return;
+            }
+            Err(other) => other,
+        };
+        let msg = match msg.downcast::<SeriesLoaded>() {
+            Ok(l) => {
+                if l.0 == self.novel_order && l.1 == self.series_page {
+                    self.series = match l.2 {
                         Ok(p) => Fetch::Ready(p),
                         Err(e) => Fetch::Error(e),
                     };
@@ -363,7 +427,12 @@ impl Page<KinNovel> for DiscoverPage {
         let per = per_page(cx, self.sub);
         match self.sub {
             Sub::Latest => {
-                if let Fetch::Ready(list) = &self.latest {
+                if self.novel_series {
+                    if let Fetch::Ready(list) = &self.series {
+                        let urls: Vec<String> = list.items.iter().map(|s| s.cover.clone()).collect();
+                        self.request_cover_urls(cx, &urls);
+                    }
+                } else if let Fetch::Ready(list) = &self.latest {
                     let items = list.items.clone();
                     self.request_covers(cx, &items);
                 }
@@ -395,12 +464,22 @@ impl Page<KinNovel> for DiscoverPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header_with_icon(&mut ink, frame, &theme, &m, "发现", &super::status_text(), false, Some(widgets::HeaderIcon::Search));
-        cx.hits.add(HIT_SEARCH, Rect::new(bar.right() - bar.h as i32, 0, bar.h, bar.h));
+        cx.hits.add(HIT_SEARCH, Rect::new(bar.right() - bar.h as i32, 0, bar.h, bar.h)).no_feedback();
         let labels: Vec<&str> = SUB_OPTIONS.iter().map(|(_, l)| *l).collect();
         let active = SUB_OPTIONS.iter().position(|(s, _)| *s == self.sub).unwrap_or(0);
         widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, seg_rect, &labels, active, SEG_SUB_BASE);
         if let Some(rank_rect) = rank_rect {
-            if self.sub == Sub::Comic {
+            if self.sub == Sub::Latest {
+                let gap = (m.margin / 3).max(4);
+                let sort_w = ((rank_rect.w as f32) * 0.67) as u32;
+                let view_w = rank_rect.w.saturating_sub(sort_w + gap);
+                let sort_rect = Rect::new(rank_rect.x, rank_rect.y, sort_w, rank_rect.h);
+                let view_rect = Rect::new(sort_rect.right() + gap as i32, rank_rect.y, view_w, rank_rect.h);
+                let labels: Vec<&str> = NOVEL_ORDERS.iter().map(|(_, l)| *l).collect();
+                let active = NOVEL_ORDERS.iter().position(|(o, _)| *o == self.novel_order).unwrap_or(0);
+                widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, sort_rect, &labels, active, SEG_NOVEL_ORDER_BASE);
+                widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, view_rect, &["单卷", "系列"], usize::from(self.novel_series), SEG_NOVEL_VIEW_BASE);
+            } else if self.sub == Sub::Comic {
                 let labels: Vec<&str> = COMIC_ORDERS.iter().map(|(_, l)| *l).collect();
                 let active = COMIC_ORDERS.iter().position(|(o, _)| *o == self.comic_order).unwrap_or(0);
                 widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, rank_rect, &labels, active, SEG_ORDER_BASE);
@@ -427,6 +506,25 @@ impl Page<KinNovel> for DiscoverPage {
                         widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, "暂无漫画", None);
                     } else {
                         self.draw_books(&mut ink, frame, &theme, &m, cx.hits, width, area, &items);
+                    }
+                    let pr = Rect::new(0, list_bottom, cx.width, m.pager_h());
+                    widgets::pager(&mut ink, frame, cx.hits, &theme, &m, pr, (page - 1).max(0) as usize, total_pages.max(1) as usize, HIT_PREV, HIT_NEXT);
+                }
+            },
+            Sub::Latest if self.novel_series => match &self.series {
+                Fetch::Loading => widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, "加载中…", None),
+                Fetch::Offline => widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, "离线，无法加载", Some(("重试", HIT_RETRY))),
+                Fetch::Error(e) => {
+                    let text = format!("加载失败\n{}", ink.fit(e, m.small, (cx.width - 2 * m.margin) as f32));
+                    widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, &text, Some(("重试", HIT_RETRY)));
+                }
+                Fetch::Ready(list) => {
+                    let items = list.items.clone();
+                    let (page, total_pages) = (list.page, list.total_pages);
+                    if items.is_empty() {
+                        widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, "暂无系列", None);
+                    } else {
+                        self.draw_series(&mut ink, frame, &theme, &m, cx.hits, width, area, &items);
                     }
                     let pr = Rect::new(0, list_bottom, cx.width, m.pager_h());
                     widgets::pager(&mut ink, frame, cx.hits, &theme, &m, pr, (page - 1).max(0) as usize, total_pages.max(1) as usize, HIT_PREV, HIT_NEXT);
@@ -528,41 +626,122 @@ impl Page<KinNovel> for DiscoverPage {
     fn on_input(&mut self, cx: &mut Cx<KinNovel>, event: &InputEvent) -> Transition<KinNovel> {
         let InputEvent::Gesture(g) = event else { return Transition::None };
         if g.kind != GestureKind::Tap {
-            return Transition::None;
+            return self.swipe_input(cx, g.kind);
         }
         let Some(hit) = cx.hits.at(Point { x: g.start.0, y: g.start.1 }) else { return Transition::None };
         if let Some(t) = super::tab_transition(hit, Tab::Discover) {
             return t;
         }
-        {
-            let HitId(id) = hit;
-            if (SEG_SUB_BASE..SEG_SUB_BASE + SUB_OPTIONS.len() as u32).contains(&id) {
-                let (sub, _) = SUB_OPTIONS[(id - SEG_SUB_BASE) as usize];
-                self.switch(cx, sub);
-                return Transition::None;
-            }
-            if (SEG_ORDER_BASE..SEG_ORDER_BASE + COMIC_ORDERS.len() as u32).contains(&id) {
-                let (order, _) = COMIC_ORDERS[(id - SEG_ORDER_BASE) as usize];
-                if order != self.comic_order {
-                    self.comic_order = order;
-                    self.load_comic(cx, 1);
+        self.handle_tap(cx, hit)
+    }
+}
+
+impl DiscoverPage {
+    fn turn(&mut self, cx: &mut Cx<KinNovel>, delta: i64) -> Transition<KinNovel> {
+        match self.sub {
+            Sub::Latest if self.novel_series => {
+                let total = self.series.ready().map_or(i64::MAX, |l| l.total_pages);
+                let page = (self.series_page + delta).clamp(1, total.max(1));
+                if page != self.series_page {
+                    self.load_series(cx, page);
                     cx.request_redraw(RefreshHint::Ui);
                 }
-                return Transition::None;
             }
-            if (SEG_RANK_BASE..SEG_RANK_BASE + 3).contains(&id) {
-                let (days, _) = RANK_OPTIONS[(id - SEG_RANK_BASE) as usize];
-                if days != self.rank_kind {
-                    self.load_rank(cx, days);
+            Sub::Latest => {
+                let total = self.latest.ready().map_or(i64::MAX, |l| l.total_pages);
+                let page = (self.latest_page + delta).clamp(1, total.max(1));
+                if page != self.latest_page {
+                    self.load_latest(cx, page);
                     cx.request_redraw(RefreshHint::Ui);
                 }
-                return Transition::None;
             }
+            Sub::Rank => {
+                if let Fetch::Ready(all) = &self.rank {
+                    let per = per_page(cx, Sub::Rank);
+                    let pages = all.len().div_ceil(per).max(1) as i64;
+                    let next = (self.rank_page as i64 + delta).clamp(0, pages - 1) as usize;
+                    if next != self.rank_page {
+                        self.rank_page = next;
+                        cx.request_redraw(RefreshHint::Ui);
+                    }
+                }
+            }
+            Sub::Category if self.selected.is_some() => {
+                let total = self.category_list.ready().map_or(i64::MAX, |l| l.total_pages);
+                let page = (self.category_page + delta).clamp(1, total.max(1));
+                if page != self.category_page {
+                    self.load_category(cx, page);
+                    cx.request_redraw(RefreshHint::Ui);
+                }
+            }
+            Sub::Category => {}
+            Sub::Comic => {
+                let total = self.comic.ready().map_or(i64::MAX, |l| l.total_pages);
+                let page = (self.comic_page + delta).clamp(1, total.max(1));
+                if page != self.comic_page {
+                    self.load_comic(cx, page);
+                    cx.request_redraw(RefreshHint::Ui);
+                }
+            }
+        }
+        Transition::None
+    }
+
+    fn handle_tap(&mut self, cx: &mut Cx<KinNovel>, hit: HitId) -> Transition<KinNovel> {
+        let HitId(id) = hit;
+        if (SEG_SUB_BASE..SEG_SUB_BASE + SUB_OPTIONS.len() as u32).contains(&id) {
+            let (sub, _) = SUB_OPTIONS[(id - SEG_SUB_BASE) as usize];
+            self.switch(cx, sub);
+            return Transition::None;
+        }
+        if (SEG_NOVEL_ORDER_BASE..SEG_NOVEL_ORDER_BASE + NOVEL_ORDERS.len() as u32).contains(&id) {
+            let (order, _) = NOVEL_ORDERS[(id - SEG_NOVEL_ORDER_BASE) as usize];
+            if order != self.novel_order {
+                self.novel_order = order;
+                if self.novel_series {
+                    self.load_series(cx, 1);
+                } else {
+                    self.load_latest(cx, 1);
+                }
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            return Transition::None;
+        }
+        if (SEG_NOVEL_VIEW_BASE..SEG_NOVEL_VIEW_BASE + 2).contains(&id) {
+            let series = id == SEG_NOVEL_VIEW_BASE + 1;
+            if series != self.novel_series {
+                self.novel_series = series;
+                if series {
+                    self.load_series(cx, 1);
+                } else {
+                    self.load_latest(cx, 1);
+                }
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            return Transition::None;
+        }
+        if (SEG_ORDER_BASE..SEG_ORDER_BASE + COMIC_ORDERS.len() as u32).contains(&id) {
+            let (order, _) = COMIC_ORDERS[(id - SEG_ORDER_BASE) as usize];
+            if order != self.comic_order {
+                self.comic_order = order;
+                self.load_comic(cx, 1);
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            return Transition::None;
+        }
+        if (SEG_RANK_BASE..SEG_RANK_BASE + 3).contains(&id) {
+            let (days, _) = RANK_OPTIONS[(id - SEG_RANK_BASE) as usize];
+            if days != self.rank_kind {
+                self.load_rank(cx, days);
+                cx.request_redraw(RefreshHint::Ui);
+            }
+            return Transition::None;
         }
         match hit {
             HIT_SEARCH => Transition::Push(Box::new(SearchPage::default())),
             HIT_RETRY => {
                 match self.sub {
+                    Sub::Latest if self.novel_series => self.load_series(cx, self.series_page),
                     Sub::Latest => self.load_latest(cx, self.latest_page),
                     Sub::Rank => self.load_rank(cx, self.rank_kind),
                     Sub::Category => {
@@ -582,40 +761,17 @@ impl Page<KinNovel> for DiscoverPage {
                 cx.request_redraw(RefreshHint::Ui);
                 Transition::None
             }
-            HIT_PREV | HIT_NEXT => {
-                let delta = if hit == HIT_NEXT { 1 } else { -1 };
-                match self.sub {
-                    Sub::Latest => {
-                        let page = (self.latest_page + delta).max(1);
-                        self.load_latest(cx, page);
-                    }
-                    Sub::Rank => {
-                        if let Fetch::Ready(all) = &self.rank {
-                            let per = per_page(cx, Sub::Rank);
-                            let pages = all.len().div_ceil(per).max(1) as i64;
-                            self.rank_page = (self.rank_page as i64 + delta).clamp(0, pages - 1) as usize;
-                        }
-                    }
-                    Sub::Category => {
-                        let page = (self.category_page + delta).max(1);
-                        self.load_category(cx, page);
-                    }
-                    Sub::Comic => {
-                        let total = self.comic.ready().map_or(i64::MAX, |l| l.total_pages);
-                        let page = (self.comic_page + delta).clamp(1, total.max(1));
-                        if page != self.comic_page {
-                            self.load_comic(cx, page);
-                        }
-                    }
-                }
-                cx.request_redraw(RefreshHint::Ui);
-                Transition::None
-            }
+            HIT_PREV => self.turn(cx, -1),
+            HIT_NEXT => self.turn(cx, 1),
             HitId(id) if id >= ROW_BASE => {
                 let index = (id - ROW_BASE) as usize;
                 match self.sub {
                     Sub::Comic => match self.comic.ready().and_then(|l| l.items.get(index)) {
                         Some(b) => Self::navigate_to(b.id),
+                        None => Transition::None,
+                    },
+                    Sub::Latest if self.novel_series => match self.series.ready().and_then(|l| l.items.get(index)) {
+                        Some(s) => Transition::Push(Box::new(SeriesPage::new(s.name.clone(), 0))),
                         None => Transition::None,
                     },
                     Sub::Latest => match self.latest.ready().and_then(|l| l.items.get(index)) {
@@ -652,6 +808,16 @@ impl Page<KinNovel> for DiscoverPage {
                     }
                 }
             }
+            _ => Transition::None,
+        }
+    }
+}
+
+impl DiscoverPage {
+    fn swipe_input(&mut self, cx: &mut Cx<KinNovel>, kind: GestureKind) -> Transition<KinNovel> {
+        match kind {
+            GestureKind::SwipeUp | GestureKind::SwipeLeft => self.turn(cx, 1),
+            GestureKind::SwipeDown | GestureKind::SwipeRight => self.turn(cx, -1),
             _ => Transition::None,
         }
     }

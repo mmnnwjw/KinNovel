@@ -4,11 +4,12 @@
 //! 服务器按系列聚合返回 (与网页版一致), 同一系列跨页重复出现时只保留第一次。
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use kn_platform::{GestureKind, InputEvent};
 use kn_render::{Bitmap, Point, Rect};
-use kn_ui::widgets::{self, Ink};
+use kn_ui::widgets::{self, ButtonStyle, Ink};
 use kn_ui::{Cx, HitId, Page, PageId, RefreshHint, Transition};
 
 use super::book::BookDetailPage;
@@ -21,8 +22,12 @@ const HIT_PREV: HitId = HitId(2);
 const HIT_NEXT: HitId = HitId(3);
 const HIT_RETRY: HitId = HitId(4);
 const HIT_LOGIN: HitId = HitId(40);
+const HIT_CLEAR: HitId = HitId(5);
+const HIT_CLEAR_CONFIRM: HitId = HitId(6);
+const HIT_CLEAR_CANCEL: HitId = HitId(7);
 const SEG_KIND_BASE: u32 = 10;
 const ROW_BASE: u32 = 1000;
+const TOAST_TOKEN: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
@@ -49,6 +54,7 @@ enum PageState {
 }
 
 struct IdsLoaded(u64, Result<HistoryIds, String>);
+struct Cleared(Result<(), String>);
 struct BooksLoaded {
     kind: Kind,
     page: usize,
@@ -64,6 +70,9 @@ pub struct HistoryPage {
     request: u64,
     page: usize,
     covers: CoverCache,
+    confirm_clear: bool,
+    clearing: bool,
+    toast: Option<String>,
 }
 
 impl Default for HistoryPage {
@@ -76,14 +85,27 @@ impl Default for HistoryPage {
             request: 0,
             page: 0,
             covers: CoverCache::default(),
+            confirm_clear: false,
+            clearing: false,
+            toast: None,
         }
     }
 }
 
-/// 分段控件所在的一行 (表头下方)。
+/// 分段控件与右侧「清空历史」所在的一行 (表头下方)。
 fn seg_rect(cx: &Cx<KinNovel>) -> Rect {
     let m = cx.app.metrics;
-    Rect::new(m.margin as i32, m.header_h() as i32 + m.margin as i32 / 3, cx.width - 2 * m.margin, m.touch)
+    let total_w = cx.width - 2 * m.margin;
+    let clear_w = (m.touch as f32 * 2.1) as u32;
+    let gap = m.margin / 3;
+    Rect::new(m.margin as i32, m.header_h() as i32 + m.margin as i32 / 3, total_w.saturating_sub(clear_w + gap), m.touch)
+}
+
+fn clear_rect(cx: &Cx<KinNovel>) -> Rect {
+    let m = cx.app.metrics;
+    let seg = seg_rect(cx);
+    let clear_w = (m.touch as f32 * 2.1) as u32;
+    Rect::new(cx.width as i32 - m.margin as i32 - clear_w as i32, seg.y, clear_w, seg.h)
 }
 
 fn list_top(cx: &Cx<KinNovel>) -> i32 {
@@ -106,19 +128,33 @@ fn logged_in(cx: &Cx<KinNovel>) -> bool {
 }
 
 impl HistoryPage {
-    fn visible_items(&self) -> Vec<BookItem> {
-        let Some(PageState::Ready(items)) = self.pages.get(&(self.kind, self.page)) else { return Vec::new() };
-        let mut seen = HashSet::new();
-        if self.kind == Kind::Comic {
-            for (&(kind, page), state) in &self.pages {
-                if kind == Kind::Comic && page < self.page {
-                    if let PageState::Ready(items) = state {
-                        seen.extend(items.iter().map(|b| b.title.clone()));
-                    }
+    fn show_toast(&mut self, cx: &mut Cx<KinNovel>, text: impl Into<String>) {
+        self.toast = Some(text.into());
+        cx.after(std::time::Duration::from_secs(2), TOAST_TOKEN);
+        cx.request_redraw(RefreshHint::Ui);
+    }
+
+    fn page_items(&self) -> Cow<'_, [BookItem]> {
+        let Some(PageState::Ready(items)) = self.pages.get(&(self.kind, self.page)) else {
+            return Cow::Borrowed(&[]);
+        };
+        if self.kind != Kind::Comic {
+            return Cow::Borrowed(items);
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (&(kind, page), state) in &self.pages {
+            if kind == Kind::Comic && page < self.page {
+                if let PageState::Ready(prev) = state {
+                    seen.extend(prev.iter().map(|b| b.title.as_str()));
                 }
             }
         }
-        items.iter().filter(|b| self.kind != Kind::Comic || seen.insert(b.title.clone())).cloned().collect()
+        Cow::Owned(items.iter().filter(|b| seen.insert(b.title.as_str())).cloned().collect())
+    }
+
+    #[cfg(test)]
+    fn visible_items(&self) -> Vec<BookItem> {
+        self.page_items().into_owned()
     }
 
     fn ids(&self) -> &[i64] {
@@ -176,7 +212,9 @@ impl HistoryPage {
     }
 
     fn turn(&mut self, cx: &mut Cx<KinNovel>, delta: i64) -> Transition<KinNovel> {
-        if !matches!(self.status, Status::Ready) { return Transition::None; }
+        if !matches!(self.status, Status::Ready) {
+            return Transition::None;
+        }
         let total = self.total_pages(cx) as i64;
         let next = (self.page as i64 + delta).clamp(0, total - 1) as usize;
         if next != self.page {
@@ -236,6 +274,23 @@ impl Page<KinNovel> for HistoryPage {
             }
             Err(other) => other,
         };
+        let msg = match msg.downcast::<Cleared>() {
+            Ok(done) => {
+                self.clearing = false;
+                match done.0 {
+                    Ok(()) => {
+                        self.ids = HistoryIds::default();
+                        self.pages.clear();
+                        self.page = 0;
+                        self.show_toast(cx, "已清空阅读历史");
+                    }
+                    Err(e) => self.show_toast(cx, format!("清空失败: {e}")),
+                }
+                cx.request_redraw(RefreshHint::Ui);
+                return;
+            }
+            Err(other) => other,
+        };
         if let Ok(books) = msg.downcast::<BooksLoaded>() {
             if !matches!(self.pages.get(&(books.kind, books.page)), Some(PageState::Loading(request)) if *request == books.request) {
                 return;
@@ -251,6 +306,12 @@ impl Page<KinNovel> for HistoryPage {
         }
     }
 
+    fn on_timer(&mut self, cx: &mut Cx<KinNovel>, token: u32) {
+        if token == TOAST_TOKEN && self.toast.take().is_some() {
+            cx.request_redraw(RefreshHint::Ui);
+        }
+    }
+
     fn render(&mut self, cx: &mut Cx<KinNovel>, frame: &mut Bitmap) {
         let theme = cx.theme;
         let m = cx.app.metrics;
@@ -261,17 +322,21 @@ impl Page<KinNovel> for HistoryPage {
         let total = self.total_pages(cx);
         self.page = self.page.min(total.saturating_sub(1));
         let seg = seg_rect(cx);
+        let cr = clear_rect(cx);
         let top = list_top(cx);
         let row_h = m.row_h_cover();
         let list_bottom = tabs_top - m.pager_h() as i32;
-        let items = self.visible_items();
         if matches!(self.status, Status::Ready) {
             let cover_rect = widgets::cover_slot(&m, Rect::new(0, 0, cx.width, row_h));
-            for (row, book) in items.iter().enumerate() {
-                if top + (row as i32 + 1) * row_h as i32 > list_bottom {
-                    break;
-                }
-                self.covers.request(cx, &book.cover, cover_rect.w, cover_rect.h);
+            let covers: Vec<String> = self
+                .page_items()
+                .iter()
+                .enumerate()
+                .take_while(|(row, _)| top + (*row as i32 + 1) * row_h as i32 <= list_bottom)
+                .map(|(_, b)| b.cover.clone())
+                .collect();
+            for url in covers {
+                self.covers.request(cx, &url, cover_rect.w, cover_rect.h);
             }
         }
 
@@ -281,6 +346,10 @@ impl Page<KinNovel> for HistoryPage {
         let labels: Vec<&str> = KINDS.iter().map(|(_, l)| *l).collect();
         let active = KINDS.iter().position(|(k, _)| *k == self.kind).unwrap_or(0);
         widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, seg, &labels, active, SEG_KIND_BASE);
+        let has_any = matches!(self.status, Status::Ready) && (!self.ids.novel.is_empty() || !self.ids.comic.is_empty());
+        let c_label = if self.clearing { "清空中…" } else { "清空历史" };
+        widgets::button(&mut ink, frame, &theme, &m, cr, c_label, if has_any && !self.clearing { ButtonStyle::Secondary } else { ButtonStyle::Disabled });
+        cx.hits.add(HIT_CLEAR, cr).rounded(m.radius).enabled(has_any && !self.clearing);
         let area = Rect::new(0, top, cx.width, (tabs_top - top).max(0) as u32);
         match &self.status {
             Status::Loading => {
@@ -307,6 +376,7 @@ impl Page<KinNovel> for HistoryPage {
             widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, text, None);
             return;
         }
+        let items = self.page_items();
         for (row, book) in items.iter().enumerate() {
             let r = Rect::new(0, top + row as i32 * row_h as i32, cx.width, row_h);
             if r.bottom() > list_bottom {
@@ -331,10 +401,44 @@ impl Page<KinNovel> for HistoryPage {
             let pr = Rect::new(0, list_bottom, cx.width, m.pager_h());
             widgets::pager(&mut ink, frame, cx.hits, &theme, &m, pr, self.page, total, HIT_PREV, HIT_NEXT);
         }
+        if self.confirm_clear {
+            widgets::dialog(
+                &mut ink,
+                frame,
+                cx.hits,
+                &theme,
+                &m,
+                "清空阅读历史？",
+                &["小说与漫画的云端阅读历史都会被清空", "此操作不可撤销"],
+                &[("取消", HIT_CLEAR_CANCEL, ButtonStyle::Secondary), ("清空", HIT_CLEAR_CONFIRM, ButtonStyle::Primary)],
+            );
+        }
+        if let Some(text) = &self.toast {
+            widgets::toast(&mut ink, frame, &theme, &m, text, tabs_top - m.margin as i32 / 2);
+        }
     }
 
     fn on_input(&mut self, cx: &mut Cx<KinNovel>, event: &InputEvent) -> Transition<KinNovel> {
         let InputEvent::Gesture(g) = event else { return Transition::None };
+        if self.confirm_clear {
+            if g.kind == GestureKind::Tap {
+                match cx.hits.at(Point { x: g.start.0, y: g.start.1 }) {
+                    Some(HIT_CLEAR_CONFIRM) => {
+                        self.confirm_clear = false;
+                        self.clearing = true;
+                        let net = cx.app.net();
+                        cx.spawn(move || Cleared(api::clear_read_history(net.as_ref())));
+                        cx.request_ui_redraw(RefreshHint::Clean);
+                    }
+                    Some(HIT_CLEAR_CANCEL) => {
+                        self.confirm_clear = false;
+                        cx.request_ui_redraw(RefreshHint::Clean);
+                    }
+                    _ => {}
+                }
+            }
+            return Transition::None;
+        }
         match g.kind {
             GestureKind::SwipeUp | GestureKind::SwipeLeft => return self.turn(cx, 1),
             GestureKind::SwipeDown | GestureKind::SwipeRight => return self.turn(cx, -1),
@@ -363,9 +467,14 @@ impl Page<KinNovel> for HistoryPage {
             }
             HIT_PREV => self.turn(cx, -1),
             HIT_NEXT => self.turn(cx, 1),
+            HIT_CLEAR => {
+                self.confirm_clear = true;
+                cx.request_redraw(RefreshHint::Ui);
+                Transition::None
+            }
             HitId(id) if id >= ROW_BASE => {
                 let index = (id - ROW_BASE) as usize;
-                match self.visible_items().get(index) {
+                match self.page_items().get(index) {
                     Some(book) => Transition::Push(Box::new(BookDetailPage::new(book.id))),
                     None => Transition::None,
                 }

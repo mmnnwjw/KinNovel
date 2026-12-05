@@ -384,7 +384,7 @@ impl Page<KinNovel> for LockPage {
             let size = if label.len() == 1 { m.title } else { m.body };
             let color = if label.len() == 1 { theme.foreground } else { theme.muted };
             ink.text_centered(frame, r, label, size, color);
-            cx.hits.add(id, r.inflate(-2));
+            cx.hits.add(id, r.inflate(-4)).rounded(m.radius / 2);
         }
         // 键格细线: 横线 4 条 (含顶边), 竖线 2 条
         for row in 0..4 {

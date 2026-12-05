@@ -132,6 +132,74 @@ pub fn download_with(url: &str, limit: usize, timeout: Duration, tls: Arc<Client
     Err(NetError::protocol("重定向次数过多"))
 }
 
+/// 流式下载 URL 正文到 `out` (状态 200 时写入 `out`); 跟随最多 3 次重定向 (跨主机去掉 Authorization)。
+/// 非 200 状态不写 `out`, 返回 `(status, body_preview)` (正文最多读 64 KB) 供调用方处理 401 / 解析错误 JSON。
+pub fn download_to_writer(
+    url: &str,
+    extra_headers: &[(&str, String)],
+    limit: usize,
+    timeout: Duration,
+    tls: Arc<ClientConfig>,
+    out: &mut dyn Write,
+    progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+) -> Result<(u16, Vec<u8>), NetError> {
+    let (_, initial_server_url) = split_url(url).map(|(s, _)| ((), s))?;
+    let initial_host = ServerUrl::parse(&initial_server_url)?.host;
+    let mut url = url.to_string();
+    for _ in 0..4 {
+        let (server, path) = split_url(&url)?;
+        let parsed = ServerUrl::parse(&server)?;
+        let mut stream = NetStream::connect(&parsed.host, parsed.port, parsed.secure, timeout, tls.clone())?;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        let same_host = parsed.host.eq_ignore_ascii_case(&initial_host);
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KinNovel/1.0\r\n", parsed.host_header());
+        let mut has_accept = false;
+        for (k, v) in extra_headers {
+            if !same_host && k.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
+            request.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_accept {
+            request.push_str("Accept: */*\r\n");
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        stream.write_all(request.as_bytes())?;
+        stream.flush()?;
+
+        let (status, headers, chunked, content_length, raw) = read_response_head(&mut stream)?;
+        let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        match status {
+            200 => {
+                let mut sink = |chunk: &[u8]| out.write_all(chunk).map_err(NetError::from);
+                stream_response_body(&mut stream, raw, chunked, content_length, limit, &mut sink, progress)?;
+                out.flush()?;
+                return Ok((200, Vec::new()));
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                let location = header("location").ok_or_else(|| NetError::protocol("重定向缺少 Location"))?;
+                url = resolve_location(&server, &path, location.trim());
+            }
+            _ => {
+                let mut body = Vec::new();
+                let mut sink = |chunk: &[u8]| {
+                    let take = chunk.len().min(64 * 1024 - body.len());
+                    body.extend_from_slice(&chunk[..take]);
+                    Ok(())
+                };
+                // 失败响应尽量读一点以提取错误消息, 解析不出/中途断开也返回状态码。
+                let _ = stream_response_body(&mut stream, raw, chunked, content_length, 64 * 1024, &mut sink, &mut |_, _| true);
+                return Ok((status, body));
+            }
+        }
+    }
+    Err(NetError::protocol("重定向次数过多"))
+}
+
 /// 按当前地址 (`server` = "scheme://host[:port]", `path` = "/a/b?q") 解析重定向的
 /// `Location` (RFC 3986 §5.2): 绝对地址、`//host/..`、`/..`、相对路径 (含 `./` `../`)、`?q`。
 fn resolve_location(server: &str, path: &str, location: &str) -> String {
@@ -197,8 +265,8 @@ fn split_url(url: &str) -> Result<(String, String), NetError> {
     }
 }
 
-/// 读响应: (状态码, 头, 正文)。正文按 chunked / Content-Length / 读到关闭 三种方式, 都受 limit 约束。
-fn read_response(stream: &mut NetStream, limit: usize, progress: &mut dyn FnMut(usize, Option<usize>) -> bool) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> {
+/// 读响应头: (状态码, 头, 是否 chunked, Content-Length, 已经一起读进来的正文开头)。
+fn read_response_head(stream: &mut NetStream) -> Result<(u16, Vec<(String, String)>, bool, Option<usize>, Vec<u8>), NetError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end = loop {
@@ -224,14 +292,27 @@ fn read_response(stream: &mut NetStream, limit: usize, progress: &mut dyn FnMut(
     let get = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
     let chunked = get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let content_length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
+    let raw = buf.split_off(header_end + 4);
+    Ok((status, headers, chunked, content_length, raw))
+}
+
+/// 按 chunked / Content-Length / 读到关闭 三种方式流式写出正文, 受 limit 约束。
+fn stream_response_body(
+    stream: &mut NetStream,
+    mut raw: Vec<u8>,
+    chunked: bool,
+    content_length: Option<usize>,
+    limit: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
+    progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+) -> Result<(), NetError> {
     if content_length.is_some_and(|n| n > limit) {
         return Err(NetError::protocol("下载内容超过上限"));
     }
-    let mut raw = buf.split_off(header_end + 4);
     let too_big = || NetError::protocol("下载内容超过上限");
-    // 读一块正文并报告进度 (已收到的原始字节数, chunked 时含块头, 只用于显示和测速)
+    let mut tmp = [0u8; 8192];
     let mut received = raw.len();
-    let mut read_body = |stream: &mut NetStream, tmp: &mut [u8]| -> Result<usize, NetError> {
+    let mut read_more = |stream: &mut NetStream, tmp: &mut [u8]| -> Result<usize, NetError> {
         let n = stream.read(tmp)?;
         received += n;
         if !progress(received, content_length) {
@@ -239,65 +320,103 @@ fn read_response(stream: &mut NetStream, limit: usize, progress: &mut dyn FnMut(
         }
         Ok(n)
     };
+    let mut written = 0usize;
     if chunked {
-        // 逐块解析; 原始数据不够时继续读
-        let mut body = Vec::new();
-        let mut pos = 0usize;
         loop {
             let line_end = loop {
-                if let Some(i) = find_subslice(&raw[pos..], b"\r\n") {
-                    break pos + i;
+                if let Some(i) = find_subslice(&raw, b"\r\n") {
+                    break i;
                 }
-                let n = read_body(stream, &mut tmp)?;
+                if raw.len() > 4096 {
+                    return Err(NetError::protocol("chunked 块头过大"));
+                }
+                let n = read_more(stream, &mut tmp)?;
                 if n == 0 {
                     return Err(NetError::network("chunked 响应提前结束"));
                 }
                 raw.extend_from_slice(&tmp[..n]);
             };
-            let size_text = String::from_utf8_lossy(&raw[pos..line_end]).to_string();
+            let size_text = String::from_utf8_lossy(&raw[..line_end]).to_string();
             let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
                 .map_err(|_| NetError::protocol("chunked 长度无效"))?;
-            pos = line_end + 2;
+            raw.drain(..line_end + 2);
             if size == 0 {
-                break;
+                return Ok(());
             }
-            if body.len() + size > limit {
+            if written + size > limit {
                 return Err(too_big());
             }
-            while raw.len() < pos + size + 2 {
-                let n = read_body(stream, &mut tmp)?;
+            written += size;
+            let mut rem = size;
+            while rem > 0 {
+                if !raw.is_empty() {
+                    let take = raw.len().min(rem);
+                    sink(&raw[..take])?;
+                    raw.drain(..take);
+                    rem -= take;
+                } else {
+                    let n = read_more(stream, &mut tmp)?;
+                    if n == 0 {
+                        return Err(NetError::network("chunked 响应提前结束"));
+                    }
+                    let take = n.min(rem);
+                    sink(&tmp[..take])?;
+                    rem -= take;
+                    if n > take {
+                        raw.extend_from_slice(&tmp[take..n]);
+                    }
+                }
+            }
+            while raw.len() < 2 {
+                let n = read_more(stream, &mut tmp)?;
                 if n == 0 {
                     return Err(NetError::network("chunked 响应提前结束"));
                 }
                 raw.extend_from_slice(&tmp[..n]);
             }
-            body.extend_from_slice(&raw[pos..pos + size]);
-            // 用过的原始数据马上丢掉, 峰值内存不再是正文的两倍
-            raw.drain(..pos + size + 2);
-            pos = 0;
+            raw.drain(..2);
         }
-        return Ok((status, headers, body));
     }
-    loop {
-        if let Some(total) = content_length {
-            if raw.len() >= total {
-                raw.truncate(total);
-                break;
-            }
-        }
-        let n = read_body(stream, &mut tmp)?;
-        if n == 0 {
-            if content_length.is_some_and(|total| raw.len() < total) {
-                return Err(NetError::network("响应正文不完整"));
-            }
-            break;
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if raw.len() > limit {
+    let emit_slice = |slice: &[u8], written: &mut usize, sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>| -> Result<(), NetError> {
+        if *written + slice.len() > limit {
             return Err(too_big());
         }
+        sink(slice)?;
+        *written += slice.len();
+        Ok(())
+    };
+    if !raw.is_empty() {
+        let take = content_length.map_or(raw.len(), |t| raw.len().min(t));
+        emit_slice(&raw[..take], &mut written, sink)?;
+        raw.clear();
+        raw.shrink_to_fit();
     }
-    Ok((status, headers, raw))
+    loop {
+        if content_length.is_some_and(|total| written >= total) {
+            return Ok(());
+        }
+        let n = read_more(stream, &mut tmp)?;
+        if n == 0 {
+            if content_length.is_some_and(|total| written < total) {
+                return Err(NetError::network("响应正文不完整"));
+            }
+            return Ok(());
+        }
+        let take = content_length.map_or(n, |total| n.min(total - written));
+        emit_slice(&tmp[..take], &mut written, sink)?;
+    }
+}
+
+/// 读响应: (状态码, 头, 正文)。正文按 chunked / Content-Length / 读到关闭 三种方式, 都受 limit 约束。
+fn read_response(stream: &mut NetStream, limit: usize, progress: &mut dyn FnMut(usize, Option<usize>) -> bool) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> {
+    let (status, headers, chunked, content_length, raw) = read_response_head(stream)?;
+    let mut body = Vec::new();
+    let mut sink = |chunk: &[u8]| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    };
+    stream_response_body(stream, raw, chunked, content_length, limit, &mut sink, progress)?;
+    Ok((status, headers, body))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -478,5 +597,33 @@ mod tests {
             ("https://img.lightnovel.life".to_string(), "/a/b.jpg?x=1&y=2".to_string())
         );
         assert_eq!(split_url("http://h:8080").unwrap(), ("http://h:8080".to_string(), "/".to_string()));
+    }
+
+    #[test]
+    fn download_to_writer_streams_content_length_and_chunked() {
+        let headers = [("Authorization", "Bearer tok".to_string())];
+        let (server, rx) = serve_seq(vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".into()]);
+        let mut out = Vec::new();
+        let (status, err) = download_to_writer(&format!("{server}/dl"), &headers, 100, Duration::from_secs(5), tls(), &mut out, &mut |_, _| true).unwrap();
+        assert_eq!((status, err.is_empty(), out), (200, true, b"hello".to_vec()));
+        assert!(rx.recv().unwrap().contains("Authorization: Bearer tok\r\n"));
+
+        let url = serve_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7;ext=1\r\n, world\r\n0\r\n\r\n".to_vec());
+        let mut out = Vec::new();
+        let (status, _) = download_to_writer(&url, &[], 100, Duration::from_secs(5), tls(), &mut out, &mut |_, _| true).unwrap();
+        assert_eq!((status, out), (200, b"hello, world".to_vec()));
+    }
+
+    #[test]
+    fn download_to_writer_returns_error_body_without_writing_out() {
+        let json = r#"{"Msg":"金币不足","Status":402}"#.as_bytes();
+        let mut raw = format!("HTTP/1.1 402 Payment Required\r\nContent-Length: {}\r\n\r\n", json.len()).into_bytes();
+        raw.extend_from_slice(json);
+        let url = serve_once(raw);
+        let mut out = Vec::new();
+        let (status, body) = download_to_writer(&url, &[], 100, Duration::from_secs(5), tls(), &mut out, &mut |_, _| true).unwrap();
+        assert_eq!(status, 402);
+        assert!(out.is_empty());
+        assert_eq!(body, json);
     }
 }

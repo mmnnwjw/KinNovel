@@ -7,7 +7,7 @@
 
 use kn_platform::{GestureKind, InputEvent};
 use kn_render::{Bitmap, Point, Rect};
-use kn_ui::widgets::Ink;
+use kn_ui::widgets::{button, ButtonStyle, Ink};
 use kn_ui::{Cx, HitId, RefreshHint};
 
 use crate::KinNovel;
@@ -167,12 +167,10 @@ fn draw(cx: &mut Cx<KinNovel>, frame: &mut Bitmap, tip: &Tip) {
     y += pad / 2;
     let gap = pad / 2;
     let bw = ((inner - gap) / 2).max(0) as u32;
-    let buttons = [(HIT_LATER, "感觉会忘记", false), (HIT_GOT_IT, "我知道了", true)];
-    for (i, (id, label, primary)) in buttons.into_iter().enumerate() {
+    let buttons = [(HIT_LATER, "感觉会忘记", ButtonStyle::Secondary), (HIT_GOT_IT, "我知道了", ButtonStyle::Primary)];
+    for (i, (id, label, style)) in buttons.into_iter().enumerate() {
         let r = Rect::new(rect.x + pad + i as i32 * (bw as i32 + gap), y, bw, btn_h as u32);
-        let (fill, text) = if primary { (theme.foreground, theme.background) } else { (theme.background, theme.foreground) };
-        frame.rounded_rect(r, m.radius, Some(fill), Some(theme.foreground), 2);
-        ink.text_centered(frame, r, label, m.body, text);
+        button(&mut ink, frame, &theme, &m, r, label, style);
         cx.hits.add(id, r).rounded(m.radius);
     }
 }

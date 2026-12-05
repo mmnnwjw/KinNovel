@@ -149,7 +149,7 @@ impl Page<KinNovel> for UpdatePage {
         let back = self.origin == Origin::App;
         let bar = widgets::header(&mut ink, frame, &theme, &m, "检查更新", &super::status_text(), back, false);
         if back {
-            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         }
         let side = m.margin as i32;
         let width = cx.width as i32 - 2 * side;

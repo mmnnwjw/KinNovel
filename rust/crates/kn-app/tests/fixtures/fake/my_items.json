@@ -1,0 +1,7 @@
+{
+  "Data": [
+    {"Key": "comic_quota_50", "Name": "漫画额度卡 (+50)", "Description": "使用后增加 50 点漫画浏览额度", "Quantity": 2, "Usable": true},
+    {"Key": "rename_card", "Name": "改名卡", "Description": "修改一次当前账号昵称", "Quantity": 1},
+    {"Key": "bookmark_pack", "Name": "书签装饰包", "Description": "解锁书架与个人卡片装饰样式", "Quantity": 2, "Usable": false}
+  ]
+}

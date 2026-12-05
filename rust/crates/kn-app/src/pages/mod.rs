@@ -5,9 +5,13 @@
 
 pub mod announce;
 pub mod book;
+pub mod checkin;
 pub mod comic;
 pub mod comments;
 pub mod discover;
+pub mod dm;
+pub mod epub;
+pub mod forum;
 pub mod history;
 pub mod image;
 pub mod light;

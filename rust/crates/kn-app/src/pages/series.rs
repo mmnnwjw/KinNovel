@@ -152,7 +152,7 @@ impl Page<KinNovel> for SeriesPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "系列", &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let area = Rect::new(0, bar.bottom(), cx.width, cx.height - bar.h);
 
         match &self.status {

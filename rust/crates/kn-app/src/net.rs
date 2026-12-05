@@ -275,34 +275,49 @@ impl ImageSource {
     }
 }
 
+fn read_cached_image(source: ImageSource, paths: &Paths, online: bool, url: &str) -> Option<CachedImage> {
+    match source {
+        ImageSource::Normal(h) if online => {
+            // 在线只命中当前尺寸, 保留下载失败才回退其它尺寸的行为。
+            if let Some(bytes) = crate::api::fixture_file(url) {
+                return Some(CachedImage::new(bytes, None));
+            }
+            let file = paths.image_file(url, h);
+            let bytes = std::fs::read(&file).ok()?;
+            store::touch(&file);
+            Some(CachedImage::new(bytes, Some(file)))
+        }
+        _ => source.load(paths, None, url).ok().flatten(),
+    }
+}
+
 /// 缓存读取和解码走 Local; 只有缺失的字节进入 Net, 不被 API 请求堵住。
 pub fn spawn_image<M: std::any::Any + Send, F: FnOnce(Result<Option<CachedImage>, String>) -> M + Send + 'static>(
-    cx: &kn_ui::Cx<crate::KinNovel>, paths: Paths, net: Option<Client>, url: String, source: ImageSource,
-    valid: impl Fn() -> bool + Send + 'static, finish: F,
+    cx: &kn_ui::Cx<crate::KinNovel>,
+    paths: Paths,
+    net: Option<Client>,
+    url: String,
+    source: ImageSource,
+    valid: impl Fn() -> bool + Send + 'static,
+    finish: F,
 ) {
     let Some(spawner) = cx.spawner() else { return };
+    let poster = cx.page_poster();
     cx.spawn_local_droppable(move || {
-        if !valid() { spawner.spawn_on(kn_ui::Lane::Local, true, move || finish(Ok(None))); return; }
-        let cached = match source {
-            ImageSource::Normal(h) if net.is_some() => {
-                // 在线只命中当前尺寸, 保留下载失败才回退其它尺寸的行为。
-                if let Some(bytes) = crate::api::fixture_file(&url) { Some(CachedImage::new(bytes, None)) }
-                else {
-                    let file = paths.image_file(&url, h);
-                    std::fs::read(&file).ok().map(|bytes| { store::touch(&file); CachedImage::new(bytes, Some(file)) })
-                }
-            }
-            _ => source.load(&paths, None, &url).ok().flatten(),
-        };
-        if cached.is_some() || net.is_none() {
-            spawner.spawn_on(kn_ui::Lane::Local, true, move || finish(Ok(cached)));
-        } else {
-            let local = spawner.clone();
-            spawner.spawn_on(kn_ui::Lane::Net, true, move || {
-                let result = if valid() { source.load(&paths, net.as_ref(), &url) } else { Ok(None) };
-                local.spawn_on(kn_ui::Lane::Local, true, move || finish(result));
-            });
+        if !valid() {
+            poster.post(finish(Ok(None)));
+            return;
         }
+        let cached = read_cached_image(source, &paths, net.is_some(), &url);
+        if cached.is_some() || net.is_none() {
+            poster.post(finish(Ok(cached)));
+            return;
+        }
+        let local = spawner.clone();
+        spawner.spawn_on(kn_ui::Lane::Net, true, move || {
+            let result = if valid() { source.load(&paths, net.as_ref(), &url) } else { Ok(None) };
+            local.spawn_on(kn_ui::Lane::Local, true, move || finish(result));
+        });
     });
 }
 

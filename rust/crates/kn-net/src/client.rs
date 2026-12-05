@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +39,15 @@ const NON_IDEMPOTENT_METHODS: &[&str] = &[
     "DeleteComment",
     "SendDirectMessage",
     "UseSignMakeupCard",
+    "UseShopItem",
+    "UseRenameCard",
+    "CreateCommunityThread",
+    "CreateCommunityReply",
+    "DeleteCommunityReply",
+    "ToggleCommunityThreadLike",
+    "ToggleCommunityThreadFavorite",
+    "MarkDirectMessagesRead",
+    "SetDirectMessageBlock",
 ];
 
 fn is_non_idempotent(method: &str) -> bool {
@@ -102,9 +112,17 @@ struct Relogin {
     ok: bool,
 }
 
+struct PositionUpdate {
+    generation: u64,
+    book_id: i64,
+    chapter_id: i64,
+    xpath: String,
+    priority: i32,
+}
+
 #[derive(Default)]
 struct PositionQueue {
-    pending: VecDeque<(u64, i64, i64, String, i32)>,
+    pending: VecDeque<PositionUpdate>,
     last: Option<(u64, i64, i64, String)>,
     running: bool,
 }
@@ -120,7 +138,8 @@ struct Inner {
     session: SessionStore,
     hub: Arc<SignalRClient>,
     refresh_lock: Mutex<()>,
-    generation: Mutex<u64>,
+    session_lock: Mutex<()>,
+    generation: AtomicU64,
     positions: Mutex<PositionQueue>,
     shelf_lock: Mutex<()>,
     flight: Mutex<HashMap<String, Arc<Inflight>>>,
@@ -132,7 +151,7 @@ struct Inner {
     relogin: Mutex<Relogin>,
     /// The saved account was rejected by the login endpoint (see
     /// [`Client::take_account_rejected`]).
-    account_rejected: std::sync::atomic::AtomicBool,
+    account_rejected: AtomicBool,
 }
 
 /// Blocking, thread-safe API client. Cheap to `clone()` (shares one `Arc`),
@@ -172,7 +191,8 @@ impl Client {
                 session,
                 hub: SignalRClient::new(hub_config, Some(token_provider)),
                 refresh_lock: Mutex::new(()),
-                generation: Mutex::new(0),
+                session_lock: Mutex::new(()),
+                generation: AtomicU64::new(0),
                 positions: Mutex::new(PositionQueue::default()),
                 shelf_lock: Mutex::new(()),
                 flight: Mutex::new(HashMap::new()),
@@ -180,7 +200,7 @@ impl Client {
                 health: ServerHealth::default(),
                 account: Mutex::new(None),
                 relogin: Mutex::new(Relogin::default()),
-                account_rejected: std::sync::atomic::AtomicBool::new(false),
+                account_rejected: AtomicBool::new(false),
             }
         });
         Client(inner)
@@ -195,6 +215,68 @@ impl Client {
     /// 同 [`Client::download`], 带进度回调 (`progress(已收到, 总长)` 返回 false 时放弃)。
     pub fn download_with(&self, url: &str, limit: usize, progress: &mut dyn FnMut(usize, Option<usize>) -> bool) -> Result<Vec<u8>, NetError> {
         crate::http::download_with(url, limit, self.0.timeout, crate::stream::tls_config(self.0.strict_tls), progress)
+    }
+
+    /// 官方 EPUB 下载 (`GET /api/book/download?bid=<book_id>`) 流式写入 `dest`。
+    /// 401 时刷新/重登重试一次; 其它错误 (含扣费后中断) 绝不重试。
+    pub fn download_book_epub(&self, book_id: i64, dest: &std::path::Path, progress: &mut dyn FnMut(usize, Option<usize>) -> bool) -> Result<(), NetError> {
+        const EPUB_LIMIT: usize = 256 * 1024 * 1024;
+        const EPUB_TIMEOUT: Duration = Duration::from_secs(60);
+        let generation = self.generation();
+        let mut token = self.get_access_token()?.ok_or_else(|| NetError::Auth("请先登录".into()))?;
+        let url = format!("{}/api/book/download?bid={book_id}", self.0.hub.server());
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".tmp-kn{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let tmp = dest.with_file_name(tmp_name);
+
+        let attempt = |tok: &str, progress: &mut dyn FnMut(usize, Option<usize>) -> bool| -> Result<(u16, Vec<u8>), NetError> {
+            self.0.hub.rate_limit.wait();
+            let mut file = std::fs::File::create(&tmp)?;
+            let headers = [
+                ("Accept", "application/octet-stream, application/json".to_string()),
+                ("User-Agent", "KinNovel/1.0".to_string()),
+                ("x-id", self.0.visitor_id.clone()),
+                ("Authorization", format!("Bearer {tok}")),
+            ];
+            let res = http::download_to_writer(&url, &headers, EPUB_LIMIT, EPUB_TIMEOUT, self.tls_config(), &mut file, progress)?;
+            if res.0 == 200 {
+                use std::io::Write;
+                file.flush()?;
+                file.sync_all()?;
+            }
+            Ok(res)
+        };
+
+        let result = (|| -> Result<(), NetError> {
+            let (mut status, mut body) = attempt(&token, progress)?;
+            if status == 401 {
+                self.write_in_session(generation, || {
+                    self.0.session.set_many(vec![("Token", Value::String(String::new())), ("TokenUpdatedAt", json!(0))])
+                })?;
+                token = match self.refresh_access_token() {
+                    Ok(Some(t)) => t,
+                    _ if self.relogin(generation) => self.get_access_token()?.ok_or_else(|| NetError::Auth("登录已失效".into()))?,
+                    Ok(None) => return Err(NetError::Auth("登录已失效".into())),
+                    Err(e) => return Err(e),
+                };
+                (status, body) = attempt(&token, progress)?;
+            }
+            if status != 200 {
+                return Err(parse_http_api_error(status, &body));
+            }
+            self.ensure_session(generation)?;
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        self.0.health.record(&result.as_ref().map(|_| Value::Null).map_err(Clone::clone));
+        result
     }
 
     pub fn set_server(&self, server: &str) {
@@ -385,44 +467,22 @@ impl Client {
     /// ([`password_hash`]; the server only ever sees the hash, so the app
     /// can store that instead of the password).
     pub fn login_hashed(&self, email: &str, hash: &str) -> Result<Value, NetError> {
-        let generation = {
-            let mut generation = self.0.generation.lock().unwrap();
-            *generation += 1;
-            self.set_account(None);
-            self.0.account_rejected.store(false, std::sync::atomic::Ordering::SeqCst);
-            self.0.cache.lock().unwrap().clear();
-            self.0.session.clear_credentials()?;
-            *generation
-        };
-        self.0.hub.close();
+        let generation = self.reset_session(None, false)?;
         self.login_inner(email, hash, false, generation)
     }
 
     /// 后台使用保存的账号; 不开启新会话, 因而不能撤销用户刚做出的退出。
     pub fn login_saved(&self) -> Result<Value, NetError> {
         let (generation, account) = {
-            let generation = self.0.generation.lock().unwrap();
-            (*generation, self.account())
+            let _guard = self.0.session_lock.lock().unwrap();
+            (self.generation(), self.account())
         };
         let (email, hash) = account.ok_or_else(|| NetError::network("未登录"))?;
         let result = self.login_inner(&email, &hash, false, generation);
         if matches!(result, Err(NetError::Auth(_))) {
-            self.reject_in_session(generation);
+            let _ = self.reset_session(Some(generation), true);
         }
         result
-    }
-
-    fn reject_in_session(&self, expected: u64) {
-        {
-            let mut generation = self.0.generation.lock().unwrap();
-            if *generation != expected { return; }
-            *generation += 1;
-            self.set_account(None);
-            let _ = self.0.session.clear_credentials();
-            self.0.cache.lock().unwrap().clear();
-            self.0.account_rejected.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.0.hub.close();
     }
 
     /// The account set with [`Client::set_account`], as (email, hash).
@@ -438,36 +498,51 @@ impl Client {
     /// forget it and the session, and raise the flag the app polls with
     /// [`Client::take_account_rejected`] to bring up its login page.
     pub fn reject_account(&self) {
-        let _ = self.logout();
-        self.0.account_rejected.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.reset_session(None, true);
     }
 
     /// True once after [`Client::reject_account`].
     pub fn take_account_rejected(&self) -> bool {
-        self.0.account_rejected.swap(false, std::sync::atomic::Ordering::SeqCst)
+        self.0.account_rejected.swap(false, Ordering::SeqCst)
     }
 
     /// Forgets the session (tokens + user) and the re-login account.
     pub fn logout(&self) -> Result<(), NetError> {
-        let result = {
-            let mut generation = self.0.generation.lock().unwrap();
-            *generation += 1;
-            self.set_account(None);
-            self.0.account_rejected.store(false, std::sync::atomic::Ordering::SeqCst);
-            self.0.cache.lock().unwrap().clear();
-            self.0.session.clear_credentials()
-        };
-        self.0.hub.close();
-        result
+        self.reset_session(None, false).map(|_| ())
     }
 
-    fn generation(&self) -> u64 { *self.0.generation.lock().unwrap() }
+    fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::SeqCst)
+    }
 
-    /// 检查与写入共用会话锁, 退出/切换账号之后旧任务不能再落盘。
-    fn in_session<T>(&self, expected: u64, work: impl FnOnce() -> Result<T, NetError>) -> Result<T, NetError> {
-        let generation = self.0.generation.lock().unwrap();
-        if *generation != expected { return Err(NetError::network("会话已改变")); }
+    fn ensure_session(&self, expected: u64) -> Result<(), NetError> {
+        if self.generation() != expected {
+            return Err(NetError::network("会话已改变"));
+        }
+        Ok(())
+    }
+
+    /// 串行化会话变更/落盘, 退出或切换账号后旧任务不再修改凭据或缓存。
+    fn write_in_session<T>(&self, expected: u64, work: impl FnOnce() -> Result<T, NetError>) -> Result<T, NetError> {
+        let _guard = self.0.session_lock.lock().unwrap();
+        self.ensure_session(expected)?;
         work()
+    }
+
+    fn reset_session(&self, expected: Option<u64>, rejected: bool) -> Result<u64, NetError> {
+        let (next, result) = {
+            let _guard = self.0.session_lock.lock().unwrap();
+            if let Some(exp) = expected {
+                self.ensure_session(exp)?;
+            }
+            let next = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.set_account(None);
+            self.0.account_rejected.store(rejected, Ordering::SeqCst);
+            self.0.cache.lock().unwrap().clear();
+            (next, self.0.session.clear_credentials())
+        };
+        self.0.hub.close();
+        result.map(|()| next)
     }
 
     /// `nested` = called from the 401 handler: fetch the user straight from
@@ -478,25 +553,28 @@ impl Client {
         // 2026-10-16. Only those verdicts mean the account itself is wrong;
         // HTTP error pages (proxy 403/404, 5xx) and rate limiting do not.
         let mut verdict = false;
-        let response = self
-            .http_call_verdict("/api/user/login", Some(json!({"email": email, "password": hash})), "POST", None, &mut verdict);
-        let credentials = self.in_session(generation, || response)
-            .map_err(|e| match e {
-                NetError::Api { status: 401 | 404, message } if verdict => NetError::Auth(message),
-                other => other,
-            })?;
-        self.in_session(generation, || self.store_credentials(&credentials))?;
+        let response = self.http_call_verdict("/api/user/login", Some(json!({"email": email, "password": hash})), "POST", None, &mut verdict);
+        self.ensure_session(generation)?;
+        let credentials = response.map_err(|e| match e {
+            NetError::Api { status: 401 | 404, message } if verdict => NetError::Auth(message),
+            other => other,
+        })?;
+        self.write_in_session(generation, || self.store_credentials(&credentials))?;
         // The open hub connection (if any) was authorized with the old token.
         self.0.hub.close();
-        let user = if nested { self.hub_invoke("GetMyInfo", json!({}), true, 0, generation) } else { self.get_my_info() };
+        let user = if nested {
+            self.hub_invoke("GetMyInfo", json!({}), true, 0, generation)
+        } else {
+            self.get_my_info()
+        };
         let user = match user {
             Ok(u) => u,
             Err(e) => {
-                let _ = self.in_session(generation, || self.0.session.clear_credentials());
+                let _ = self.write_in_session(generation, || self.0.session.clear_credentials());
                 return Err(e);
             }
         };
-        self.in_session(generation, || self.0.session.set_many(vec![("User", user.clone())]))?;
+        self.write_in_session(generation, || self.0.session.set_many(vec![("User", user.clone())]))?;
         Ok(user)
     }
 
@@ -522,7 +600,7 @@ impl Client {
             return Ok(None);
         };
         let _guard = self.0.refresh_lock.lock().unwrap();
-        self.in_session(generation, || Ok(()))?;
+        self.ensure_session(generation)?;
         let token = self.0.session.get_str("Token").filter(|s| !s.is_empty());
         let updated = self.0.session.get("TokenUpdatedAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if let Some(t) = &token {
@@ -531,10 +609,16 @@ impl Client {
             }
         }
         let response = self.http_call("/api/user/refresh_token", Some(json!({"token": refresh})), "POST", None);
-        match self.in_session(generation, || response) {
+        self.ensure_session(generation)?;
+        match response {
             Ok(value) => match value.as_str() {
                 Some(t) if !t.is_empty() => {
-                    self.in_session(generation, || self.0.session.set_many(vec![("Token", Value::String(t.to_string())), ("TokenUpdatedAt", json!(now_epoch_secs()))]))?;
+                    self.write_in_session(generation, || {
+                        self.0.session.set_many(vec![
+                            ("Token", Value::String(t.to_string())),
+                            ("TokenUpdatedAt", json!(now_epoch_secs())),
+                        ])
+                    })?;
                     Ok(Some(t.to_string()))
                 }
                 _ => Ok(None),
@@ -544,7 +628,7 @@ impl Client {
                 // that the refresh token itself is dead; only drop
                 // credentials on an explicit "invalid" status.
                 if e.is_refresh_invalid() {
-                    let _ = self.in_session(generation, || self.0.session.clear_credentials());
+                    let _ = self.write_in_session(generation, || self.0.session.clear_credentials());
                 }
                 Err(e)
             }
@@ -561,7 +645,7 @@ impl Client {
             return Ok(None);
         }
         let user = self.get_my_info()?;
-        self.in_session(generation, || self.0.session.set_many(vec![("User", user.clone())]))?;
+        self.write_in_session(generation, || self.0.session.set_many(vec![("User", user.clone())]))?;
         Ok(Some(user))
     }
 
@@ -665,16 +749,19 @@ impl Client {
             }
         }
         if let (Ok(value), false, Some(k)) = (&result, cache_ttl.is_zero(), &key) {
-            let _ = self.in_session(generation, || { self.cache_set(k.clone(), value.clone(), cache_ttl); Ok(()) });
+            let _ = self.write_in_session(generation, || {
+                self.cache_set(k.clone(), value.clone(), cache_ttl);
+                Ok(())
+            });
         }
         result
     }
 
     fn invoke_direct(&self, method: &str, params: Value, priority: i32, generation: u64) -> Result<Value, NetError> {
         let dump = std::env::var_os("KN_DUMP_API").map(|p| (p, params.clone()));
-        self.in_session(generation, || Ok(()))?;
+        self.ensure_session(generation)?;
         let result = self.invoke_direct_inner(method, params, priority, generation);
-        let result = self.in_session(generation, || Ok(result))?;
+        self.ensure_session(generation)?;
         self.0.health.record(&result);
         if let Some((path, params)) = dump {
             dump_call(&path, method, &params, &result);
@@ -683,7 +770,7 @@ impl Client {
     }
 
     fn hub_invoke(&self, method: &str, params: Value, retry: bool, priority: i32, generation: u64) -> Result<Value, NetError> {
-        let connection = self.in_session(generation, || Ok(self.0.hub.generation()))?;
+        let connection = self.write_in_session(generation, || Ok(self.0.hub.generation()))?;
         self.0.hub.invoke_in_generation(method, params, true, None, retry, priority, connection)
     }
 
@@ -696,7 +783,9 @@ impl Client {
                 // Access token expired mid-flight: drop it, refresh, retry
                 // exactly once on a fresh connection. Mirrors api.py's
                 // `_invoke_direct`.
-                self.in_session(generation, || self.0.session.set_many(vec![("Token", Value::String(String::new())), ("TokenUpdatedAt", json!(0))]))?;
+                self.write_in_session(generation, || {
+                    self.0.session.set_many(vec![("Token", Value::String(String::new())), ("TokenUpdatedAt", json!(0))])
+                })?;
                 let failed = match self.refresh_access_token() {
                     Ok(Some(_)) => {
                         self.0.hub.close();
@@ -713,7 +802,7 @@ impl Client {
                 // The session itself is gone (refresh token rejected, or the
                 // server still says unauthorized with a fresh token): log in
                 // again with the configured account and retry once.
-                self.in_session(generation, || Ok(()))?;
+                self.ensure_session(generation)?;
                 if self.relogin(generation) {
                     return self.hub_invoke(method, params, retry, priority, generation);
                 }
@@ -731,14 +820,18 @@ impl Client {
             return false;
         };
         let mut state = self.0.relogin.lock().unwrap();
-        if state.generation != generation { *state = Relogin { generation, ..Default::default() }; }
+        if state.generation != generation {
+            *state = Relogin { generation, ..Default::default() };
+        }
         if let Some(last) = state.last {
             let wait = if state.ok { RELOGIN_AFTER_OK } else { RELOGIN_AFTER_FAIL };
             if last.elapsed() < wait {
                 return state.ok;
             }
         }
-        if self.in_session(generation, || Ok(())).is_err() { return false; }
+        if self.ensure_session(generation).is_err() {
+            return false;
+        }
         state.last = Some(Instant::now());
         let mut rejected = false;
         state.ok = match self.login_inner(&email, &hash, true, generation) {
@@ -755,7 +848,9 @@ impl Client {
         };
         let ok = state.ok;
         drop(state);
-        if rejected { self.reject_in_session(generation); }
+        if rejected {
+            let _ = self.reset_session(Some(generation), true);
+        }
         ok
     }
 
@@ -898,30 +993,39 @@ impl Client {
     /// `priority`: 0 = 交互级; 数字越大越让位给其它请求 (换章时的上传用后台优先级)。
     pub fn queue_read_position(&self, book_id: i64, chapter_id: i64, xpath: String, priority: i32) {
         // 在 UI 调用时入队, 不让线程调度或请求优先级改变同一本书的位置顺序。
-        let generation = self.0.generation.lock().unwrap();
+        let _guard = self.0.session_lock.lock().unwrap();
+        let generation = self.generation();
         let mut queue = self.0.positions.lock().unwrap();
-        let key = (*generation, book_id, chapter_id, xpath.clone());
-        if !queue.running && queue.last.as_ref() == Some(&key) { return; }
-        queue.pending.retain(|p| p.0 == *generation && p.1 != book_id);
-        queue.pending.push_back((*generation, book_id, chapter_id, xpath, priority));
-        if queue.running { return; }
+        let key = (generation, book_id, chapter_id, xpath.clone());
+        if !queue.running && queue.last.as_ref() == Some(&key) {
+            return;
+        }
+        queue.pending.retain(|p| p.generation == generation && p.book_id != book_id);
+        queue.pending.push_back(PositionUpdate { generation, book_id, chapter_id, xpath, priority });
+        if queue.running {
+            return;
+        }
         queue.running = true;
         let net = self.clone();
-        if let Err(e) = std::thread::Builder::new().name("kn-progress".into()).spawn(move || loop {
+        let spawned = std::thread::Builder::new().name("kn-progress".into()).spawn(move || loop {
             let next = {
                 let mut queue = net.0.positions.lock().unwrap();
                 match queue.pending.pop_front() {
                     Some(next) => next,
-                    None => { queue.running = false; return; }
+                    None => {
+                        queue.running = false;
+                        return;
+                    }
                 }
             };
-            let (generation, book_id, chapter_id, xpath, priority) = next;
-            let result = net.invoke_direct("SaveReadPosition", json!({"Bid": book_id, "Cid": chapter_id, "XPath": if xpath.is_empty() { "." } else { &xpath }}), priority, generation);
-            match result {
-                Ok(_) => net.0.positions.lock().unwrap().last = Some((generation, book_id, chapter_id, xpath)),
+            let xp = if next.xpath.is_empty() { "." } else { &next.xpath };
+            let params = json!({"Bid": next.book_id, "Cid": next.chapter_id, "XPath": xp});
+            match net.invoke_direct("SaveReadPosition", params, next.priority, next.generation) {
+                Ok(_) => net.0.positions.lock().unwrap().last = Some((next.generation, next.book_id, next.chapter_id, next.xpath)),
                 Err(e) => eprintln!("[net] 进度上传失败: {e}"),
             }
-        }) {
+        });
+        if let Err(e) = spawned {
             queue.running = false;
             eprintln!("[net] 无法启动进度上传: {e}");
         }
@@ -1013,6 +1117,10 @@ impl Client {
         self.invoke("MarkNotifications", json!({"Ids": ids}), 0, Duration::ZERO)
     }
 
+    pub fn mark_all_notifications(&self) -> Result<Value, NetError> {
+        self.invoke("MarkNotifications", json!({"All": true}), 0, Duration::ZERO)
+    }
+
     pub fn get_book_shelf(&self) -> Result<Value, NetError> {
         // The shelf is written back as a full-table overwrite; normalize
         // only, never drop comics/folders here.
@@ -1060,9 +1168,187 @@ impl Client {
         self.invoke("BuyShopItem", json!({"Key": key, "Quantity": quantity}), 0, Duration::ZERO)
     }
 
+    pub fn use_shop_item(&self, key: &str) -> Result<Value, NetError> {
+        self.invoke("UseShopItem", json!({"Key": key}), 0, Duration::ZERO)
+    }
+
+    pub fn use_rename_card(&self, user_name: &str) -> Result<Value, NetError> {
+        self.invoke("UseRenameCard", json!({"UserName": user_name}), 0, Duration::ZERO)
+    }
+
     pub fn get_comments(&self, comment_type: &str, target_id: i64, page: i64) -> Result<Value, NetError> {
         self.invoke("GetComments", json!({"Type": comment_type, "Id": target_id, "Page": page}), 0, Duration::ZERO)
     }
+
+    pub fn get_series_list(&self, page: i64, size: i64, order: &str, ignore_japanese: bool, ignore_ai: bool, category_id: Option<i64>) -> Result<Value, NetError> {
+        let mut params = helpers::object(vec![
+            ("Type", json!("Novel")),
+            ("Page", json!(page)),
+            ("Size", json!(size)),
+            ("Order", json!(order)),
+            ("IgnoreJapanese", json!(ignore_japanese)),
+            ("IgnoreAI", json!(ignore_ai)),
+        ]);
+        if let Some(c) = category_id {
+            params["CategoryId"] = json!(c);
+        }
+        let result = self.invoke("GetSeriesList", params, 0, Duration::ZERO)?;
+        Ok(helpers::normalize_list(result, "Data"))
+    }
+
+    pub fn post_comment(&self, comment_type: &str, target_id: i64, content: &str) -> Result<Value, NetError> {
+        self.invoke("PostComment", json!({"Type": comment_type, "Id": target_id, "Content": content}), 0, Duration::ZERO)
+    }
+
+    pub fn reply_comment(&self, comment_type: &str, target_id: i64, content: &str, parent_id: i64, reply_id: Option<i64>) -> Result<Value, NetError> {
+        let mut params = helpers::object(vec![
+            ("Type", json!(comment_type)),
+            ("Id", json!(target_id)),
+            ("Content", json!(content)),
+            ("ParentId", json!(parent_id)),
+        ]);
+        if let Some(rid) = reply_id {
+            params["ReplyId"] = json!(rid);
+        }
+        self.invoke("ReplyComment", params, 0, Duration::ZERO)
+    }
+
+    pub fn delete_comment(&self, id: i64) -> Result<Value, NetError> {
+        self.invoke("DeleteComment", json!({"Id": id}), 0, Duration::ZERO)
+    }
+
+    pub fn get_sign_in_calendar(&self, year: i32, month: u32) -> Result<Value, NetError> {
+        self.invoke("GetSignInCalendar", json!({"Year": year, "Month": month}), 0, Duration::ZERO)
+    }
+
+    pub fn use_sign_makeup_card(&self, date: &str) -> Result<Value, NetError> {
+        self.invoke("UseSignMakeupCard", json!({"Date": date}), 0, Duration::ZERO)
+    }
+
+    pub fn get_coin_log(&self, page: i64, size: i64) -> Result<Value, NetError> {
+        let result = self.invoke("GetCoinLog", json!({"Page": page, "Size": size}), 0, Duration::ZERO)?;
+        Ok(helpers::normalize_data(result, "Data"))
+    }
+
+    pub fn get_point_log(&self, page: i64, size: i64) -> Result<Value, NetError> {
+        let result = self.invoke("GetPointLog", json!({"Page": page, "Size": size}), 0, Duration::ZERO)?;
+        Ok(helpers::normalize_data(result, "Data"))
+    }
+
+    pub fn get_community_home(&self, board_key: &str, order: &str, page: i64, size: i64) -> Result<Value, NetError> {
+        self.invoke(
+            "GetCommunityHome",
+            json!({"BoardKey": board_key, "SubCategoryKey": "", "KeyWords": "", "Order": order, "Scope": "all", "Page": page, "Size": size}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn get_community_feed(&self, board_key: &str, order: &str, page: i64, size: i64) -> Result<Value, NetError> {
+        self.invoke(
+            "GetCommunityFeed",
+            json!({"BoardKey": board_key, "SubCategoryKey": "", "KeyWords": "", "Order": order, "Scope": "all", "Page": page, "Size": size}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn get_community_thread(&self, thread_id: i64, reply_page: i64, reply_size: i64, track_view: bool, focus_reply_id: Option<i64>) -> Result<Value, NetError> {
+        let mut params = helpers::object(vec![
+            ("ThreadId", json!(thread_id)),
+            ("ReplyPage", json!(reply_page)),
+            ("ReplySize", json!(reply_size)),
+            ("TrackView", json!(track_view)),
+        ]);
+        if let Some(id) = focus_reply_id {
+            params["FocusReplyId"] = json!(id);
+        }
+        self.invoke("GetCommunityThread", params, 0, Duration::ZERO)
+    }
+
+    pub fn create_community_thread(&self, board_key: &str, title: &str, content_html: &str) -> Result<Value, NetError> {
+        self.invoke(
+            "CreateCommunityThread",
+            json!({"BoardKey": board_key, "SubCategoryKey": "", "Title": title, "ContentHtml": content_html}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn create_community_reply(&self, thread_id: i64, content: &str, reply_to_id: Option<i64>) -> Result<Value, NetError> {
+        let mut params = helpers::object(vec![("ThreadId", json!(thread_id)), ("Content", json!(content))]);
+        if let Some(id) = reply_to_id {
+            params["ReplyToId"] = json!(id);
+        }
+        self.invoke("CreateCommunityReply", params, 0, Duration::ZERO)
+    }
+
+    pub fn delete_community_reply(&self, reply_id: i64) -> Result<Value, NetError> {
+        self.invoke("DeleteCommunityReply", json!({"ReplyId": reply_id}), 0, Duration::ZERO)
+    }
+
+    pub fn toggle_community_thread_like(&self, thread_id: i64) -> Result<Value, NetError> {
+        self.invoke("ToggleCommunityThreadLike", json!({"ThreadId": thread_id}), 0, Duration::ZERO)
+    }
+
+    pub fn toggle_community_thread_favorite(&self, thread_id: i64) -> Result<Value, NetError> {
+        self.invoke("ToggleCommunityThreadFavorite", json!({"ThreadId": thread_id}), 0, Duration::ZERO)
+    }
+
+    pub fn get_direct_conversations(&self, before_message_id: Option<i64>, size: i64) -> Result<Value, NetError> {
+        self.invoke(
+            "GetDirectConversations",
+            json!({"BeforeMessageId": before_message_id.unwrap_or(0), "Size": size}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn get_direct_messages(&self, peer_user_id: i64, before_message_id: Option<i64>, size: i64) -> Result<Value, NetError> {
+        self.invoke(
+            "GetDirectMessages",
+            json!({"PeerUserId": peer_user_id, "BeforeMessageId": before_message_id.unwrap_or(0), "Size": size}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn send_direct_message(&self, recipient_user_id: i64, client_message_id: &str, content: &str) -> Result<Value, NetError> {
+        self.invoke(
+            "SendDirectMessage",
+            json!({"RecipientUserId": recipient_user_id, "ClientMessageId": client_message_id, "Content": content}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn mark_direct_messages_read(&self, peer_user_id: i64, through_message_id: i64) -> Result<Value, NetError> {
+        self.invoke(
+            "MarkDirectMessagesRead",
+            json!({"PeerUserId": peer_user_id, "ThroughMessageId": through_message_id}),
+            0,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn set_direct_message_block(&self, user_id: i64, is_blocked: bool) -> Result<Value, NetError> {
+        self.invoke("SetDirectMessageBlock", json!({"UserId": user_id, "IsBlocked": is_blocked}), 0, Duration::ZERO)
+    }
+}
+
+fn parse_http_api_error(status: u16, body: &[u8]) -> NetError {
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+        let msg = obj
+            .get("Msg")
+            .or_else(|| obj.get("msg"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        let code = obj.get("Status").or_else(|| obj.get("status")).and_then(Value::as_i64).unwrap_or(status as i64) as i32;
+        return NetError::api(msg, code);
+    }
+    NetError::api(format!("HTTP {status}"), status as i32)
 }
 
 fn get_access_token(inner: &Arc<Inner>) -> Result<Option<String>, NetError> {

@@ -10,6 +10,7 @@ use kn_ui::{Cx, HitId, Page, PageId, RefreshHint, Transition};
 
 use super::comic::ComicReaderPage;
 use super::comments::CommentsPage;
+use super::epub::EpubDownloadPage;
 use super::reader::{Entry, ReaderJump, ReaderPage};
 use super::search::SearchPage;
 use super::series::SeriesPage;
@@ -27,6 +28,7 @@ const HIT_COMMENTS: HitId = HitId(5);
 const HIT_SERIES: HitId = HitId(6);
 const HIT_AUTHOR: HitId = HitId(7);
 const HIT_SHELF: HitId = HitId(8);
+const HIT_DOWNLOAD: HitId = HitId(9);
 const HIT_TAG_BASE: u32 = 100;
 
 enum Status {
@@ -192,7 +194,7 @@ impl Page<KinNovel> for BookDetailPage {
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let heading = if matches!(&self.status, Status::Ready(info) if info.is_comic) { "漫画详情" } else { "书籍详情" };
         let bar = widgets::header(&mut ink, frame, &theme, &m, heading, &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let area = Rect::new(0, bar.bottom(), cx.width, cx.height - bar.h);
 
         let info = match &self.status {
@@ -235,16 +237,15 @@ impl Page<KinNovel> for BookDetailPage {
         let author_w = ink.text(frame, info_x, y, &author, m.small, if has_author { theme.foreground } else { theme.muted });
         if has_author {
             // 点作者 → 按作者搜索 (网页版 BookInfo 的作者链接)
-            cx.hits.add(HIT_AUTHOR, Rect::new(info_x, y, (author_w.ceil() as u32).max(m.touch), (m.small * 1.5) as u32));
+            cx.hits.add(HIT_AUTHOR, Rect::new(info_x, y, (author_w.ceil() as u32).max(m.touch).min(info_w as u32), (m.small * 1.5) as u32)).no_feedback();
         }
         y += (m.small * 1.5) as i32;
         if !info.series_name.is_empty() {
             let series = ink.fit(&format!("系列: {} >", info.series_name), m.small, info_w);
             let series_top = y;
-            ink.text(frame, info_x, y, &series, m.small, theme.muted);
+            let series_w = ink.text(frame, info_x, y, &series, m.small, theme.muted);
             y += (m.small * 1.5) as i32;
-            // 触控区域扩大到最小触控高, 向下延伸 (该区域内没有其它命中)。
-            cx.hits.add(HIT_SERIES, Rect::new(info_x, series_top, info_w as u32, m.touch));
+            cx.hits.add(HIT_SERIES, Rect::new(info_x, series_top, (series_w.ceil() as u32 + m.margin / 2).min(info_w as u32), (m.small * 1.5) as u32)).no_feedback();
         }
         if !info.book.last_chapter.is_empty() {
             let last = ink.fit(&format!("最新: {}", info.book.last_chapter), m.small, info_w);
@@ -267,7 +268,7 @@ impl Page<KinNovel> for BookDetailPage {
                 }
                 x += ink.text(frame, x as i32, y, sep, m.small, theme.muted);
                 let tw = ink.text(frame, x as i32, y, tag, m.small, theme.foreground);
-                cx.hits.add(HitId(HIT_TAG_BASE + i as u32), Rect::new(x as i32, y, tw.ceil() as u32, (line_h + m.margin as i32 / 2) as u32));
+                cx.hits.add(HitId(HIT_TAG_BASE + i as u32), Rect::new(x as i32, y, tw.ceil() as u32, line_h as u32)).no_feedback();
                 x += tw;
             }
             y += line_h;
@@ -275,6 +276,14 @@ impl Page<KinNovel> for BookDetailPage {
 
         let btn_h = m.touch as i32;
         let gap = m.margin as i32 / 3;
+        if !info.is_comic && info.can_download && shelf_button {
+            let dl_label = if info.download_cost > 0 { format!("下载 EPUB · {}币", info.download_cost) } else { "下载 EPUB".to_string() };
+            let dl_w = (ink.width(&dl_label, m.small).ceil() as u32 + m.margin).max((m.touch as f32 * 2.2) as u32).min(info_w as u32);
+            let dl_rect = Rect::new(info_x, y + gap, dl_w, m.touch);
+            widgets::button(&mut ink, frame, &theme, &m, dl_rect, &dl_label, ButtonStyle::Secondary);
+            cx.hits.add(HIT_DOWNLOAD, dl_rect).rounded(m.radius);
+            y = dl_rect.bottom();
+        }
         let bottom_y = cx.height as i32 - btn_h - m.margin as i32 / 2;
 
         // 简介: 占满到底部按钮上方, 放不下的最后一行以 … 结尾
@@ -353,6 +362,10 @@ impl Page<KinNovel> for BookDetailPage {
                 Transition::Push(Box::new(CatalogPage::new(self.book_id, info.chapters.clone(), current)))
             }
             HIT_COMMENTS => Transition::Push(Box::new(CommentsPage::new("Book", self.book_id))),
+            HIT_DOWNLOAD => {
+                let Status::Ready(info) = &self.status else { return Transition::None };
+                Transition::Push(Box::new(EpubDownloadPage::new(self.book_id, info.book.author.clone(), info.book.title.clone(), info.download_cost)))
+            }
             HIT_SHELF => {
                 let Status::Ready(info) = &self.status else { return Transition::None };
                 let (net, id, comic) = (cx.app.net(), self.book_id, info.is_comic);
@@ -533,7 +546,7 @@ impl Page<KinNovel> for CatalogPage {
             let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
             let title = if self.from_reader { "目录与书签" } else { "目录" };
             let bar = widgets::header(&mut ink, frame, &theme, &m, title, &super::status_text(), true, false);
-            cx.hits.add(CAT_HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+            cx.hits.add(CAT_HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
             let mut top = bar.bottom();
             if self.from_reader {
                 let side = m.margin as i32;

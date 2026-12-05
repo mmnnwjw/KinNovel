@@ -1,8 +1,8 @@
 {
   "Coin": 320,
   "Items": [
-    {"Key": "theme_night", "Name": "夜间主题徽标", "Price": 50, "Owned": 1},
-    {"Key": "avatar_frame_gold", "Name": "金色头像框", "Price": 200, "Owned": 0},
-    {"Key": "bookmark_pack", "Name": "书签装饰包", "Price": 80, "Owned": 2}
+    {"Key": "comic_quota_50", "Name": "漫画额度卡 (+50)", "Description": "使用后增加 50 点漫画浏览额度", "Price": 50, "Owned": 2},
+    {"Key": "rename_card", "Name": "改名卡", "Description": "修改一次当前账号昵称", "Price": 200, "Owned": 1},
+    {"Key": "bookmark_pack", "Name": "书签装饰包", "Description": "解锁书架与个人卡片装饰样式", "Price": 80, "Owned": 2}
   ]
 }

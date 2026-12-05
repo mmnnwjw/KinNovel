@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use kn_platform::{GestureKind, InputEvent};
 use kn_render::{Bitmap, Point, Rect};
-use kn_ui::widgets::{self, Ink};
+use kn_ui::widgets::{self, ButtonStyle, Ink};
 use kn_ui::{Cx, HitId, Page, PageId, RefreshHint, Transition};
 
 use super::book::BookDetailPage;
@@ -22,7 +22,7 @@ use super::comic::ComicReaderPage;
 use super::reader::{Entry, ReaderPage};
 use super::shelf_edit::{FolderNamePage, MovePickerPage};
 use super::Tab;
-use crate::api::{self, ShelfData, ShelfEntry, ShelfRef};
+use crate::api::{self, ShelfData, ShelfEntry, ShelfFilter, ShelfRef};
 use crate::covers::CoverCache;
 use crate::store::{self, CachedChapter, LastRead};
 use crate::KinNovel;
@@ -39,6 +39,13 @@ const HIT_ACT_MOVE: HitId = HitId(9);
 const HIT_ACT_REMOVE: HitId = HitId(10);
 const HIT_ACT_RENAME: HitId = HitId(11);
 const HIT_ACT_CLOSE: HitId = HitId(12);
+const HIT_ACT_PIN: HitId = HitId(13);
+const HIT_ORGANIZE: HitId = HitId(14);
+const HIT_SELECT_PAGE: HitId = HitId(15);
+const HIT_SELECT_DONE: HitId = HitId(16);
+const HIT_BATCH_MOVE: HitId = HitId(17);
+const HIT_BATCH_REMOVE: HitId = HitId(18);
+const FILTER_BASE: u32 = 20;
 /// 列表行: ROW_BASE + 序号
 const ROW_BASE: u32 = 1000;
 
@@ -126,6 +133,7 @@ struct ShelfWritten(Result<String, String>);
 enum Confirm {
     RemoveBook { id: i64, title: String },
     DeleteFolder { id: String, title: String },
+    RemoveMany(Vec<ShelfRef>),
 }
 
 #[derive(Default)]
@@ -143,11 +151,15 @@ pub struct ShelfPage {
     covers: CoverCache,
     /// 当前所在的文件夹路径 (空 = 根)
     folder: Vec<String>,
+    filter: ShelfFilter,
     /// 长按弹出的操作菜单
     menu: Option<ShelfEntry>,
     confirm: Option<Confirm>,
     /// 正在写回书架
     saving: bool,
+    /// 批量整理模式
+    selecting: bool,
+    selected: Vec<ShelfRef>,
     /// 一次性提示 (上次异常退出), 几秒后消失
     notice: Option<String>,
 }
@@ -341,7 +353,7 @@ impl Page<KinNovel> for ShelfPage {
                 return Transition::None;
             }
             let hit = cx.hits.at(Point { x: g.start.0, y: g.start.1 });
-            if hit.is_some_and(|h| [HIT_ACT_MOVE, HIT_ACT_REMOVE, HIT_ACT_RENAME, HIT_ACT_CLOSE].contains(&h)) {
+            if hit.is_some_and(|h| [HIT_ACT_PIN, HIT_ACT_MOVE, HIT_ACT_REMOVE, HIT_ACT_RENAME, HIT_ACT_CLOSE].contains(&h)) {
                 self.menu = None;
                 cx.request_ui_redraw(RefreshHint::Clean);
             }
@@ -350,6 +362,13 @@ impl Page<KinNovel> for ShelfPage {
                 ShelfEntry::Folder { id, title, .. } => (ShelfRef::Folder(id.clone()), title.clone()),
             };
             return match hit {
+                Some(HIT_ACT_PIN) => {
+                    self.saving = true;
+                    let net = cx.app.net();
+                    cx.spawn(move || ShelfWritten(api::shelf_pin_top(net.as_ref(), &what).map(|_| "已置顶".to_string())));
+                    cx.request_redraw(RefreshHint::Ui);
+                    Transition::None
+                }
                 Some(HIT_ACT_MOVE) => match &self.cloud {
                     Some(Ok(data)) => Transition::Push(Box::new(MovePickerPage::new(data, what, title))),
                     _ => Transition::None,
@@ -387,7 +406,7 @@ impl Page<KinNovel> for ShelfPage {
             return Transition::None;
         }
         match g.kind {
-            GestureKind::Long if self.showing_cloud(cx) && !self.saving => {
+            GestureKind::Long if self.showing_cloud(cx) && !self.saving && !self.selecting => {
                 let entry = match cx.hits.at(Point { x: g.start.0, y: g.start.1 }) {
                     Some(HitId(id)) if id >= ROW_BASE => self.entries.get((id - ROW_BASE) as usize).cloned(),
                     _ => None,
@@ -406,8 +425,60 @@ impl Page<KinNovel> for ShelfPage {
                 if hit == HIT_NEW_FOLDER {
                     return Transition::Push(Box::new(FolderNamePage::create(self.folder.clone())));
                 }
+                if hit == HIT_ORGANIZE && self.showing_cloud(cx) {
+                    self.selecting = true;
+                    self.selected.clear();
+                    cx.request_redraw(RefreshHint::Ui);
+                    return Transition::None;
+                }
+                if hit == HIT_SELECT_DONE {
+                    self.selecting = false;
+                    self.selected.clear();
+                    cx.request_redraw(RefreshHint::Ui);
+                    return Transition::None;
+                }
+                if hit == HIT_SELECT_PAGE {
+                    let per = self.cloud_per_page(cx);
+                    let page_refs: Vec<ShelfRef> = self.entries.iter().skip(self.page * per).take(per).map(entry_ref).collect();
+                    let all_selected = !page_refs.is_empty() && page_refs.iter().all(|r| self.selected.contains(r));
+                    if all_selected {
+                        self.selected.retain(|r| !page_refs.contains(r));
+                    } else {
+                        for r in page_refs {
+                            if !self.selected.contains(&r) {
+                                self.selected.push(r);
+                            }
+                        }
+                    }
+                    cx.request_redraw(RefreshHint::Ui);
+                    return Transition::None;
+                }
+                if hit == HIT_BATCH_MOVE && !self.selected.is_empty() {
+                    if let Some(Ok(data)) = &self.cloud {
+                        let label = format!("{} 项", self.selected.len());
+                        return Transition::Push(Box::new(MovePickerPage::new_many(data, self.selected.clone(), label)));
+                    }
+                    return Transition::None;
+                }
+                if hit == HIT_BATCH_REMOVE && !self.selected.is_empty() {
+                    self.confirm = Some(Confirm::RemoveMany(self.selected.clone()));
+                    cx.request_redraw(RefreshHint::Ui);
+                    return Transition::None;
+                }
+                let HitId(id) = hit;
+                if (FILTER_BASE..FILTER_BASE + ShelfFilter::ALL.len() as u32).contains(&id) {
+                    let filter = ShelfFilter::ALL[(id - FILTER_BASE) as usize];
+                    if filter != self.filter {
+                        self.filter = filter;
+                        self.page = 0;
+                        self.refresh_entries();
+                        cx.request_redraw(RefreshHint::Ui);
+                    }
+                    return Transition::None;
+                }
                 if hit == HIT_FOLDER_UP {
                     self.folder.pop();
+                    self.selected.clear();
                     self.refresh_entries();
                     self.page = 0;
                     cx.request_redraw(RefreshHint::Ui);
@@ -424,6 +495,16 @@ impl Page<KinNovel> for ShelfPage {
                     HIT_PREV => self.turn(cx, -1),
                     HIT_NEXT => self.turn(cx, 1),
                     HitId(id) if id >= ROW_BASE && cloud_mode => match self.entries.get((id - ROW_BASE) as usize).cloned() {
+                        Some(entry) if self.selecting => {
+                            let r = entry_ref(&entry);
+                            if let Some(pos) = self.selected.iter().position(|x| x == &r) {
+                                self.selected.remove(pos);
+                            } else {
+                                self.selected.push(r);
+                            }
+                            cx.request_redraw(RefreshHint::Ui);
+                            Transition::None
+                        }
                         Some(ShelfEntry::Book(b)) => Transition::Push(Box::new(BookDetailPage::new(b.id))),
                         Some(ShelfEntry::Folder { id, .. }) => {
                             self.folder.push(id);
@@ -461,7 +542,8 @@ impl ShelfPage {
         let show_continue = !in_folder && self.data.as_ref().is_some_and(|d| d.last.is_some());
         if cloud_mode && matches!(self.cloud, Some(Ok(_))) {
             let entries = &self.entries;
-            let list_bottom = tabs_top - m.pager_h() as i32;
+            let bar_bottom = if self.selecting { tabs_top - m.touch as i32 - m.margin as i32 / 3 } else { tabs_top };
+            let list_bottom = bar_bottom - m.pager_h() as i32;
             let mut y = m.header_h() as i32 + m.margin as i32 / 2;
             if show_continue {
                 y += continue_h(&m) as i32 + m.margin as i32 / 2;
@@ -496,7 +578,7 @@ impl ShelfPage {
         };
         let bar = widgets::header(&mut ink, frame, &theme, &m, &folder_title, &super::status_text(), in_folder, false);
         if in_folder {
-            cx.hits.add(HIT_FOLDER_UP, Rect::new(0, 0, bar.h, bar.h));
+            cx.hits.add(HIT_FOLDER_UP, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         }
         let side = m.margin as i32;
         let mut y = bar.bottom() + m.margin as i32 / 2;
@@ -511,21 +593,54 @@ impl ShelfPage {
             draw_continue(frame, &mut ink, cx.hits, theme, m, rect, &last, cover);
             y = rect.bottom() + m.margin as i32 / 2;
         }
-        let list_bottom = tabs_top - m.pager_h() as i32;
+        let bar_bottom = if cloud_mode && self.selecting { tabs_top - m.touch as i32 - side / 3 } else { tabs_top };
+        let list_bottom = bar_bottom - m.pager_h() as i32;
         if cloud_mode {
-            let label = if self.saving { "我的书架 · 正在保存…" } else if in_folder { "文件夹" } else { "我的书架" };
-            ink.text(frame, side, y, label, m.small, theme.muted);
-            if matches!(self.cloud, Some(Ok(_))) && !self.saving {
-                // 右侧「＋ 新建文件夹」: 字小, 命中区域按触摸尺寸放大
-                let text = "＋ 新建文件夹";
-                let w = ink.width(text, m.small).ceil() as i32;
-                let x = cx.width as i32 - side - w;
-                ink.text(frame, x, y, text, m.small, theme.foreground);
-                let text_h = (m.small * 1.6) as i32;
-                let hit_h = (m.touch as i32).max(text_h);
-                cx.hits.add(HIT_NEW_FOLDER, Rect::new(x - side / 2, y + text_h / 2 - hit_h / 2, (w + side) as u32, hit_h as u32)).rounded(m.radius);
+            let text_h = (m.small * 1.6) as i32;
+            let hit_h = (m.touch as i32).max(text_h);
+            let line_y = y + text_h;
+            if self.saving {
+                ink.text(frame, side, y, "我的书架 · 正在保存…", m.small, theme.muted);
+            } else if self.selecting {
+                ink.text(frame, side, y, &format!("已选 {} 项", self.selected.len()), m.small, theme.foreground);
+                let done_text = "完成";
+                let done_w = ink.width(done_text, m.small).ceil() as i32;
+                let done_x = cx.width as i32 - side - done_w;
+                ink.text(frame, done_x, y, done_text, m.small, theme.foreground);
+                cx.hits.add(HIT_SELECT_DONE, Rect::new(done_x - side / 3, y + text_h / 2 - hit_h / 2, (done_w + side * 2 / 3) as u32, hit_h as u32)).no_feedback();
+                let all_text = "全选本页";
+                let all_w = ink.width(all_text, m.small).ceil() as i32;
+                let all_x = done_x - side - all_w;
+                ink.text(frame, all_x, y, all_text, m.small, theme.muted);
+                cx.hits.add(HIT_SELECT_PAGE, Rect::new(all_x - side / 3, y + text_h / 2 - hit_h / 2, (all_w + side * 2 / 3) as u32, hit_h as u32)).no_feedback();
+            } else {
+                let mut fx = side;
+                let step = side * 2 / 3;
+                for (i, &filter) in ShelfFilter::ALL.iter().enumerate() {
+                    let active = filter == self.filter;
+                    let w = ink.text(frame, fx, y, filter.label(), m.small, if active { theme.foreground } else { theme.muted }).ceil() as i32;
+                    if active {
+                        frame.fill_rect(Rect::new(fx, line_y - 4, w.max(1) as u32, 4), theme.foreground);
+                    }
+                    cx.hits.add(HitId(FILTER_BASE + i as u32), Rect::new(fx - step / 3, y + text_h / 2 - hit_h / 2, (w + step * 2 / 3) as u32, hit_h as u32)).no_feedback();
+                    fx += w + step;
+                }
+                if matches!(self.cloud, Some(Ok(_))) {
+                    let text = "＋ 新建";
+                    let w = ink.width(text, m.small).ceil() as i32;
+                    let x = cx.width as i32 - side - w;
+                    ink.text(frame, x, y, text, m.small, theme.foreground);
+                    cx.hits.add(HIT_NEW_FOLDER, Rect::new(x - side / 3, y + text_h / 2 - hit_h / 2, (w + side * 2 / 3) as u32, hit_h as u32)).no_feedback();
+                    if !self.entries.is_empty() {
+                        let org = "整理";
+                        let ow = ink.width(org, m.small).ceil() as i32;
+                        let ox = x - side * 2 / 3 - ow;
+                        ink.text(frame, ox, y, org, m.small, theme.muted);
+                        cx.hits.add(HIT_ORGANIZE, Rect::new(ox - side / 3, y + text_h / 2 - hit_h / 2, (ow + side * 2 / 3) as u32, hit_h as u32)).no_feedback();
+                    }
+                }
             }
-            y += (m.small * 1.6) as i32;
+            y = line_y;
             frame.fill_rect(Rect::new(side, y - 2, cx.width - 2 * m.margin, 2), theme.foreground);
             let entries = &self.entries;
             match &self.cloud {
@@ -536,7 +651,13 @@ impl ShelfPage {
                 }
                 Some(Ok(_)) if entries.is_empty() => {
                     let area = Rect::new(0, y, cx.width, (tabs_top - y).max(0) as u32);
-                    let text = if in_folder { "文件夹是空的" } else { "书架为空\n在书籍详情页点「加入书架」" };
+                    let text = match (in_folder, self.filter) {
+                        (true, ShelfFilter::All) => "文件夹是空的",
+                        (true, _) => "此分类下文件夹是空的",
+                        (false, ShelfFilter::Novel) => "书架里还没有小说",
+                        (false, ShelfFilter::Comic) => "书架里还没有漫画",
+                        (false, ShelfFilter::All) => "书架为空\n在书籍详情页点「加入书架」",
+                    };
                     widgets::state_message(&mut ink, frame, cx.hits, &theme, &m, area, text, None);
                 }
                 Some(Ok(_)) => {
@@ -547,13 +668,17 @@ impl ShelfPage {
                     for (row, (index, entry)) in entries.iter().enumerate().skip(self.page * per_page).take(per_page).enumerate() {
                         let r = Rect::new(0, y + row as i32 * row_h as i32, cx.width, row_h);
                         let cover_rect = widgets::cover_slot(&m, r);
+                        let checked = self.selecting && self.selected.contains(&entry_ref(entry));
+                        let prefix = if !self.selecting { "" } else if checked { "[✓] " } else { "[ ] " };
                         match entry {
                             ShelfEntry::Book(book) => {
                                 let img = self.covers.get(&book.cover, cover_rect.w, cover_rect.h);
-                                widgets::list_row_cover_badged(&mut ink, frame, &theme, &m, r, img, &book.badge(), &book.title, &book.subtitle(), &book.last_update);
+                                let title = format!("{prefix}{}", book.title);
+                                widgets::list_row_cover_badged(&mut ink, frame, &theme, &m, r, img, &book.badge(), &title, &book.subtitle(), &book.last_update);
                             }
                             ShelfEntry::Folder { title, count, .. } => {
-                                widgets::list_row_cover(&mut ink, frame, &theme, &m, r, None, title, &format!("文件夹 · {count} 项"), "");
+                                let label = format!("{prefix}{title}");
+                                widgets::list_row_cover(&mut ink, frame, &theme, &m, r, None, &label, &format!("文件夹 · {count} 项"), "");
                                 draw_folder_icon(frame, &theme, &m, cover_rect);
                             }
                         }
@@ -563,6 +688,18 @@ impl ShelfPage {
                         let pr = Rect::new(0, list_bottom, cx.width, m.pager_h());
                         widgets::pager(&mut ink, frame, cx.hits, &theme, &m, pr, self.page, pages, HIT_PREV, HIT_NEXT);
                     }
+                    if self.selecting {
+                        let gap = side / 3;
+                        let by = bar_bottom + gap / 2;
+                        let bw = ((cx.width as i32 - 2 * side - gap) / 2) as u32;
+                        let has_sel = !self.selected.is_empty();
+                        let move_rect = Rect::new(side, by, bw, m.touch);
+                        widgets::button(&mut ink, frame, &theme, &m, move_rect, "移动到…", if has_sel { ButtonStyle::Secondary } else { ButtonStyle::Disabled });
+                        cx.hits.add(HIT_BATCH_MOVE, move_rect).rounded(m.radius).enabled(has_sel);
+                        let rm_rect = Rect::new(move_rect.right() + gap, by, bw, m.touch);
+                        widgets::button(&mut ink, frame, &theme, &m, rm_rect, "移出 / 删除", if has_sel { ButtonStyle::Primary } else { ButtonStyle::Disabled });
+                        cx.hits.add(HIT_BATCH_REMOVE, rm_rect).rounded(m.radius).enabled(has_sel);
+                    }
                 }
                 Some(Err(_)) | None => {}
             }
@@ -571,21 +708,21 @@ impl ShelfPage {
                     ShelfEntry::Book(b) => (b.title.clone(), b.subtitle(), "移出书架"),
                     ShelfEntry::Folder { title, count, .. } => (title.clone(), format!("文件夹 · {count} 项"), "删除"),
                 };
-                let mut buttons = vec![("移动到…", HIT_ACT_MOVE, widgets::ButtonStyle::Secondary)];
+                let mut buttons = vec![("置顶", HIT_ACT_PIN, ButtonStyle::Secondary), ("移动到…", HIT_ACT_MOVE, ButtonStyle::Secondary)];
                 if matches!(entry, ShelfEntry::Folder { .. }) {
-                    buttons.push(("重命名", HIT_ACT_RENAME, widgets::ButtonStyle::Secondary));
+                    buttons.push(("重命名", HIT_ACT_RENAME, ButtonStyle::Secondary));
                 }
-                buttons.push((remove, HIT_ACT_REMOVE, widgets::ButtonStyle::Secondary));
-                buttons.push(("取消", HIT_ACT_CLOSE, widgets::ButtonStyle::Primary));
+                buttons.push((remove, HIT_ACT_REMOVE, ButtonStyle::Secondary));
+                buttons.push(("取消", HIT_ACT_CLOSE, ButtonStyle::Primary));
                 widgets::dialog(&mut ink, frame, cx.hits, &theme, &m, &title, &[&info], &buttons);
             }
             if let Some(confirm) = &self.confirm {
-                let (title, line) = match confirm {
-                    Confirm::RemoveBook { title, .. } => ("从书架移出？".to_string(), title.clone()),
-                    Confirm::DeleteFolder { title, .. } => (format!("删除文件夹「{title}」？"), "其中的书会移到上一层".to_string()),
+                let (title, line, ok) = match confirm {
+                    Confirm::RemoveBook { title, .. } => ("从书架移出？".to_string(), title.clone(), "移出"),
+                    Confirm::DeleteFolder { title, .. } => (format!("删除文件夹「{title}」？"), "其中的书会移到上一层".to_string(), "删除"),
+                    Confirm::RemoveMany(items) => (format!("移出 / 删除选中的 {} 项？", items.len()), "文件夹中的书会保留并移到上一层".to_string(), "确认"),
                 };
-                let ok = if matches!(confirm, Confirm::RemoveBook { .. }) { "移出" } else { "删除" };
-                widgets::dialog(&mut ink, frame, cx.hits, &theme, &m, &title, &[&line], &[("取消", HIT_CANCEL, widgets::ButtonStyle::Secondary), (ok, HIT_CONFIRM, widgets::ButtonStyle::Primary)]);
+                widgets::dialog(&mut ink, frame, cx.hits, &theme, &m, &title, &[&line], &[("取消", HIT_CANCEL, ButtonStyle::Secondary), (ok, HIT_CONFIRM, ButtonStyle::Primary)]);
             }
             return;
         }
@@ -628,7 +765,7 @@ impl ShelfPage {
     /// 重算当前文件夹层的条目 (云端书架已加载时)。
     fn refresh_entries(&mut self) {
         self.entries = match &self.cloud {
-            Some(Ok(data)) => data.level(self.folder.last().map(String::as_str)),
+            Some(Ok(data)) => data.level(self.folder.last().map(String::as_str), self.filter),
             _ => Vec::new(),
         };
     }
@@ -642,6 +779,8 @@ impl ShelfPage {
 
     /// 换上新的云端书架 (或加载失败)。失败时退回本地缓存, 这时才扫描本地的书。
     fn set_cloud(&mut self, cx: &mut Cx<KinNovel>, cloud: Result<ShelfData, String>) {
+        self.selecting = false;
+        self.selected.clear();
         match &cloud {
             Ok(data) => {
                 // 别处删掉的文件夹: 退回到还存在的那一层
@@ -653,6 +792,20 @@ impl ShelfPage {
         }
         self.cloud = Some(cloud);
         self.refresh_entries();
+    }
+
+    fn cloud_per_page(&self, cx: &Cx<KinNovel>) -> usize {
+        let m = cx.app.metrics;
+        let tabs_top = cx.height as i32 - m.tab_bar_h() as i32;
+        let bar_bottom = if self.selecting { tabs_top - m.touch as i32 - m.margin as i32 / 3 } else { tabs_top };
+        let list_bottom = bar_bottom - m.pager_h() as i32;
+        let show_continue = self.folder.is_empty() && self.data.as_ref().is_some_and(|d| d.last.is_some());
+        let mut y = m.header_h() as i32 + m.margin as i32 / 2;
+        if show_continue {
+            y += continue_h(&m) as i32 + m.margin as i32 / 2;
+        }
+        y += (m.small * 1.6) as i32;
+        rows_fit(list_bottom - y, m.row_h_cover()).max(1)
     }
 
     /// 后台扫描本地章节缓存 (结果是 [`LocalBooks`])。
@@ -670,6 +823,7 @@ impl ShelfPage {
             ShelfWritten(match confirm {
                 Confirm::RemoveBook { id, .. } => api::shelf_set_book(net.as_ref(), id, false, false).map(|_| "已移出书架".to_string()),
                 Confirm::DeleteFolder { id, .. } => api::shelf_delete_folder(net.as_ref(), &id).map(|_| "已删除文件夹".to_string()),
+                Confirm::RemoveMany(items) => api::shelf_remove_many(net.as_ref(), &items).map(|_| format!("已移出 {} 项", items.len())),
             })
         });
     }
@@ -725,7 +879,7 @@ impl Page<KinNovel> for CachedBookPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, &self.book.name, &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let row_h = m.row_h();
         let list_bottom = cx.height as i32 - m.pager_h() as i32;
         let per_page = rows_fit(list_bottom - bar.bottom(), row_h);
@@ -774,5 +928,12 @@ impl CachedBookPage {
             cx.request_redraw(RefreshHint::Ui);
         }
         Transition::None
+    }
+}
+
+fn entry_ref(entry: &ShelfEntry) -> ShelfRef {
+    match entry {
+        ShelfEntry::Book(b) => ShelfRef::Book(b.id),
+        ShelfEntry::Folder { id, .. } => ShelfRef::Folder(id.clone()),
     }
 }

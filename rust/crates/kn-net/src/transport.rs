@@ -170,16 +170,26 @@ impl SignalRClient {
     pub fn close(&self) {
         let mut raw = self.raw.lock().unwrap();
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(tcp) = raw.take() { let _ = tcp.shutdown(std::net::Shutdown::Both); }
+        if let Some(tcp) = raw.take() {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
+        }
         drop(raw);
         // 协商/握手持有 state, 退出不能等网络超时; 旧连接在下次使用前按代数清理。
-        if let Ok(mut state) = self.state.try_lock() { self.close_locked(&mut state); }
+        if let Ok(mut state) = self.state.try_lock() {
+            self.close_locked(&mut state);
+        }
     }
 
-    pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::SeqCst) }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
 
     fn check_generation(&self, expected: u64) -> Result<(), NetError> {
-        if self.generation() != expected { Err(Self::closed_err()) } else { Ok(()) }
+        if self.generation() != expected {
+            Err(Self::closed_err())
+        } else {
+            Ok(())
+        }
     }
 
     fn close_locked(&self, state: &mut ConnState) {
@@ -392,7 +402,9 @@ impl SignalRClient {
         if self.is_shutdown() {
             return Err(Self::closed_err());
         }
-        if state.generation != self.generation() { self.close_locked(state); }
+        if state.generation != self.generation() {
+            self.close_locked(state);
+        }
         if state.socket.is_some() {
             if let Some(last_used) = state.last_used {
                 if last_used.elapsed() > self.idle_reconnect {
@@ -567,7 +579,6 @@ impl SignalRClient {
         let mut state = self.state.lock().unwrap();
         self.check_generation(generation)?;
         self.ensure_connected_locked(&mut state)?;
-        self.check_generation(generation)?;
         let text = format!("{}{}", serde_json::to_string(invocation).unwrap(), RECORD_SEPARATOR as char);
         if let Err(e) = state.socket.as_mut().unwrap().send(Message::Text(text.into())) {
             self.close_locked(&mut state);
@@ -656,8 +667,19 @@ impl SignalRClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn invoke_in_generation(&self, method: &str, params: Value, use_gzip: bool, timeout: Option<Duration>, retry: bool, priority: i32, generation: u64) -> Result<Value, NetError> {
-        if self.is_shutdown() { return Err(Self::closed_err()); }
+    pub(crate) fn invoke_in_generation(
+        &self,
+        method: &str,
+        params: Value,
+        use_gzip: bool,
+        timeout: Option<Duration>,
+        retry: bool,
+        priority: i32,
+        generation: u64,
+    ) -> Result<Value, NetError> {
+        if self.is_shutdown() {
+            return Err(Self::closed_err());
+        }
         self.check_generation(generation)?;
         let timeout = timeout.unwrap_or_else(|| self.timeout.mul_f64(2.0).min(Duration::from_secs(25)));
         let invocation_id = random_hex_id();

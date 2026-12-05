@@ -53,6 +53,10 @@ fn i64_of(v: &Value, key: &str) -> i64 {
     get(v, key).and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)).or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
 }
 
+fn bool_of(v: &Value, key: &str) -> bool {
+    get(v, key).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn obj_of<'a>(v: &'a Value, key: &str) -> &'a Value {
     static NULL: Value = Value::Null;
     get(v, key).unwrap_or(&NULL)
@@ -233,6 +237,8 @@ pub struct BookInfo {
     pub is_comic: bool,
     /// 同系列的书 (`Series`: `{Id, Title, Cover}`), 漫画详情用它列出其它卷
     pub series_books: Vec<BookItem>,
+    pub can_download: bool,
+    pub download_cost: i64,
 }
 
 impl BookInfo {
@@ -293,6 +299,8 @@ impl BookInfo {
             read_position_chapter_id: i64_of(obj_of(v, "ReadPosition"), "ChapterId"),
             is_comic,
             series_books,
+            can_download: bool_of(book_v, "CanDownload"),
+            download_cost: i64_of(book_v, "DownloadCost").max(0),
         }
     }
 }
@@ -319,14 +327,21 @@ pub struct MyInfo {
     pub user_name: String,
     pub level: i64,
     pub coin: i64,
+    pub exp: i64,
+    pub comic_quota: i64,
+    pub comic_quota_today: i64,
+    pub current_level_exp: i64,
+    pub next_level_exp: Option<i64>,
     pub sign_streak: i64,
     pub today_signed: bool,
+    pub unread_notifications: i64,
+    pub unread_direct_messages: i64,
 }
 
 impl MyInfo {
     pub fn parse(v: &Value) -> MyInfo {
         let growth = obj_of(v, "Growth");
-        let today_signed = growth.get("TodaySigned").and_then(Value::as_bool).unwrap_or(false)
+        let today_signed = bool_of(growth, "TodaySigned")
             || {
                 let text = {
                     let a = str_of(growth, "LastSignAt");
@@ -338,8 +353,15 @@ impl MyInfo {
             user_name: { let n = str_of(v, "UserName"); if n.is_empty() { "未知用户".to_string() } else { n } },
             level: i64_of(v, "Level"),
             coin: i64_of(growth, "Coin"),
+            exp: i64_of(growth, "Exp"),
+            comic_quota: i64_of(growth, "ComicQuota"),
+            comic_quota_today: i64_of(growth, "ComicQuotaToday"),
+            current_level_exp: i64_of(growth, "CurrentLevelExp"),
+            next_level_exp: get(growth, "NextLevelExp").and_then(Value::as_i64),
             sign_streak: i64_of(growth, "SignStreak"),
             today_signed,
+            unread_notifications: i64_of(v, "UnreadNotificationCount").max(0),
+            unread_direct_messages: i64_of(v, "UnreadDirectMessageCount").max(0),
         }
     }
 }
@@ -368,6 +390,27 @@ fn index_key(item: &Value) -> i64 {
 // 条目所在的文件夹 = parents 的最后一个。`SaveBookShelf` 整表覆盖, 所以每次写之前都重新拉取最新的表,
 // 只改目标条目, 其余条目 (含不认识的字段) 原样写回。
 // ---------------------------------------------------------------------------
+
+/// 书架筛选 (对照网页版 `pages/MyShelf/List.vue`): 全部 / 只看小说 / 只看漫画。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShelfFilter {
+    #[default]
+    All,
+    Novel,
+    Comic,
+}
+
+impl ShelfFilter {
+    pub const ALL: [ShelfFilter; 3] = [ShelfFilter::All, ShelfFilter::Novel, ShelfFilter::Comic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShelfFilter::All => "全部",
+            ShelfFilter::Novel => "小说",
+            ShelfFilter::Comic => "漫画",
+        }
+    }
+}
 
 /// 书架当前层的一项。
 #[derive(Clone, Debug, PartialEq)]
@@ -423,32 +466,68 @@ fn last_parent(item: &Value) -> Option<String> {
 
 impl ShelfData {
     /// 某一层 (None = 根) 的条目, 按 index 排序; 元数据缺失的书跳过。
-    pub fn level(&self, folder: Option<&str>) -> Vec<ShelfEntry> {
-        // 一遍算出: 这一层的条目, 以及每个文件夹直接装了几项 (以前每个文件夹各扫一遍全表)
-        let mut items: Vec<&Value> = Vec::new();
+    /// 传 `Novel`/`Comic` 时递归隐藏不含该类型书籍的空文件夹, 文件夹计数也只算符合条件的直属项。
+    pub fn level(&self, folder: Option<&str>, filter: ShelfFilter) -> Vec<ShelfEntry> {
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for it in &self.raw {
-            let parent = last_parent(it);
-            if it.is_object() && parent.as_deref() == folder {
-                items.push(it);
+        let mut active_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let matches_book = |it: &Value| -> bool {
+            let Some(id) = shelf_book_id(it) else { return false };
+            match filter {
+                ShelfFilter::All => true,
+                ShelfFilter::Novel => self.books.get(&id).is_some_and(|b| !b.comic),
+                ShelfFilter::Comic => self.books.get(&id).is_some_and(|b| b.comic),
             }
-            if let Some(p) = parent {
-                *counts.entry(p).or_default() += 1;
+        };
+        if filter == ShelfFilter::All {
+            for it in &self.raw {
+                if let Some(p) = last_parent(it) {
+                    *counts.entry(p).or_default() += 1;
+                }
+            }
+        } else {
+            for it in &self.raw {
+                if matches_book(it) {
+                    let parents = parents_of(it);
+                    if let Some(p) = parents.last() {
+                        *counts.entry(p.clone()).or_default() += 1;
+                    }
+                    active_folders.extend(parents);
+                }
+            }
+            for it in &self.raw {
+                if let Some(id) = folder_id(it) {
+                    if active_folders.contains(&id) {
+                        if let Some(p) = last_parent(it) {
+                            *counts.entry(p).or_default() += 1;
+                        }
+                    }
+                }
             }
         }
+        let mut items: Vec<&Value> = self.raw.iter().filter(|it| it.is_object() && last_parent(it).as_deref() == folder).collect();
         items.sort_by_key(|it| index_key(it));
         let mut seen = std::collections::HashSet::new();
         items
             .into_iter()
             .filter_map(|it| match folder_id(it) {
                 Some(id) => {
+                    if filter != ShelfFilter::All && !active_folders.contains(&id) {
+                        return None;
+                    }
                     let count = counts.get(&id).copied().unwrap_or(0);
                     let title = str_of(it, "title");
                     Some(ShelfEntry::Folder { title: if title.is_empty() { "文件夹".into() } else { title }, id, count })
                 }
                 None => {
                     let id = shelf_book_id(it)?;
-                    seen.insert(id).then(|| self.books.get(&id).cloned().map(ShelfEntry::Book)).flatten()
+                    let book = self.books.get(&id)?;
+                    if matches!(filter, ShelfFilter::Novel) && book.comic {
+                        return None;
+                    }
+                    if matches!(filter, ShelfFilter::Comic) && !book.comic {
+                        return None;
+                    }
+                    seen.insert(id).then(|| ShelfEntry::Book(book.clone()))
                 }
             })
             .collect()
@@ -852,8 +931,45 @@ pub fn shelf_rename_folder(net: Option<&Client>, id: &str, name: &str) -> Result
     edit_shelf(net, |items| renamed_folder(items, id, name))
 }
 
-pub fn shelf_move(net: Option<&Client>, what: &ShelfRef, to: &[String]) -> Result<(), String> {
-    edit_shelf(net, |items| moved(items, what, to))
+fn pinned_top(mut items: Vec<Value>, what: &ShelfRef) -> Result<Vec<Value>, String> {
+    let target = items.iter_mut().find(|it| what.matches(it)).ok_or("条目已不在书架上")?;
+    set_index(target, -1);
+    Ok(squeezed(items))
+}
+
+fn moved_many(mut items: Vec<Value>, targets: &[ShelfRef], to: &[String]) -> Result<Vec<Value>, String> {
+    for target in targets.iter().rev() {
+        items = moved(items, target, to)?;
+    }
+    Ok(items)
+}
+
+fn removed_many(mut items: Vec<Value>, targets: &[ShelfRef]) -> Vec<Value> {
+    let book_ids: std::collections::HashSet<i64> = targets.iter().filter_map(|t| match t {
+        ShelfRef::Book(id) => Some(*id),
+        ShelfRef::Folder(_) => None,
+    }).collect();
+    if !book_ids.is_empty() {
+        items.retain(|it| shelf_book_id(it).is_none_or(|id| !book_ids.contains(&id)));
+    }
+    for t in targets {
+        if let ShelfRef::Folder(id) = t {
+            items = without_folder(items, id);
+        }
+    }
+    squeezed(items)
+}
+
+pub fn shelf_pin_top(net: Option<&Client>, what: &ShelfRef) -> Result<(), String> {
+    edit_shelf(net, |items| pinned_top(items, what))
+}
+
+pub fn shelf_move_many(net: Option<&Client>, targets: &[ShelfRef], to: &[String]) -> Result<(), String> {
+    edit_shelf(net, |items| moved_many(items, targets, to))
+}
+
+pub fn shelf_remove_many(net: Option<&Client>, targets: &[ShelfRef]) -> Result<(), String> {
+    edit_shelf(net, |items| Ok(removed_many(items, targets)))
 }
 
 /// 阅读历史的全部 id (最新在前, 对照 `GetReadHistory()`): 小说是书 id, 漫画是分卷 (书) id。
@@ -929,19 +1045,82 @@ impl Filters {
     }
 }
 
-/// 最新/分类书目 (对照 `GetBookList`): `category_id` 为 `None` 时是"最新"。
+/// 最新/分类书目 (对照 `GetBookList`): `category_id` 为 `None` 时是"发现·小说"。
 pub fn load_book_list(net: Option<&Client>, page: i64, size: i64, category_id: Option<i64>, filters: Filters) -> Result<ListPage, String> {
+    load_book_list_ordered(net, page, size, category_id, "latest", filters)
+}
+
+pub fn load_book_list_ordered(net: Option<&Client>, page: i64, size: i64, category_id: Option<i64>, order: &str, filters: Filters) -> Result<ListPage, String> {
     let name = match category_id {
         Some(id) => format!("category_{id}_p{page}"),
-        None => format!("latest_p{page}"),
+        None if order == "latest" => format!("latest_p{page}"),
+        None => format!("latest_{order}_p{page}"),
     };
     let v = if fake_mode() {
-        load_fake(&name)?
+        load_fake(&name).or_else(|_| load_fake(&format!("latest_p{page}")))?
     } else {
         let net = net.ok_or("离线，无法加载")?;
-        net.get_book_list(page, size, None, "latest", filters.ignore_japanese, filters.ignore_ai, category_id).map_err(|e| e.to_string())?
+        net.get_book_list(page, size, None, order, filters.ignore_japanese, filters.ignore_ai, category_id).map_err(|e| e.to_string())?
     };
     Ok(parse_list_page(&v, page))
+}
+
+/// 按系列聚合浏览的小说条目 (`GetSeriesList`)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesItem {
+    pub name: String,
+    pub cover: String,
+    pub count: i64,
+    pub last_update: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SeriesListPage {
+    pub items: Vec<SeriesItem>,
+    pub page: i64,
+    pub total_pages: i64,
+}
+
+fn parse_series_list(v: &Value, requested_page: i64) -> SeriesListPage {
+    let parse = |it: &Value| {
+        let name = str_of(it, "Name");
+        SeriesItem {
+            name: if name.is_empty() { "未命名系列".to_string() } else { name },
+            cover: str_of(it, "Cover"),
+            count: i64_of(it, "Count"),
+            last_update: date_part(&str_of(it, "LastUpdatedAt")),
+        }
+    };
+    match v {
+        Value::Object(_) => {
+            let data = arr_of(v, "Data");
+            let page = { let p = i64_of(v, "Page"); if p > 0 { p } else { requested_page.max(1) } };
+            let total = { let t = i64_of(v, "TotalPages"); if t > 0 { t } else { page } };
+            SeriesListPage { items: data.into_iter().map(parse).collect(), page: page.max(1), total_pages: total.max(1) }
+        }
+        Value::Array(items) => SeriesListPage { items: items.iter().map(parse).collect(), page: requested_page.max(1), total_pages: requested_page.max(1) },
+        _ => SeriesListPage { items: Vec::new(), page: requested_page.max(1), total_pages: requested_page.max(1) },
+    }
+}
+
+pub fn load_series_list(net: Option<&Client>, page: i64, size: i64, order: &str, filters: Filters) -> Result<SeriesListPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("series_list_{order}_p{page}")).or_else(|_| load_fake("series_list_p1"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        net.get_series_list(page, size, order, filters.ignore_japanese, filters.ignore_ai, None).map_err(|e| e.to_string())?
+    };
+    Ok(parse_series_list(&v, page))
+}
+
+pub fn clear_read_history(net: Option<&Client>) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    net.clear_read_history().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 排行榜 (日/周/月, 对照 `GetRank`; 一次取全部, 翻页在本地做)。
@@ -1153,6 +1332,120 @@ pub fn sign_in(net: Option<&Client>) -> Result<(), String> {
     Ok(())
 }
 
+/// 签到日历的单日记录 (`GetSignInCalendar` 的 `Days[]`)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SignInDay {
+    pub day: u32,
+    pub streak: i64,
+    pub reward: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SignInCalendar {
+    pub year: i32,
+    pub month: u32,
+    pub days: Vec<SignInDay>,
+}
+
+fn parse_sign_in_calendar(v: &Value, year: i32, month: u32) -> SignInCalendar {
+    let days = arr_of(v, "Days")
+        .into_iter()
+        .filter_map(|d| {
+            let date = str_of(d, "SignDate");
+            let day = date.get(8..10).and_then(|s| s.parse::<u32>().ok())?;
+            Some(SignInDay { day, streak: i64_of(d, "Streak"), reward: i64_of(d, "Reward") })
+        })
+        .collect();
+    SignInCalendar {
+        year: i64_of(v, "Year").try_into().ok().filter(|&y| y > 0).unwrap_or(year),
+        month: i64_of(v, "Month").try_into().ok().filter(|&m| (1..=12).contains(&m)).unwrap_or(month),
+        days,
+    }
+}
+
+pub fn load_sign_in_calendar(net: Option<&Client>, year: i32, month: u32) -> Result<SignInCalendar, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("sign_in_calendar_{year}_{month}")).or_else(|_| load_fake("sign_in_calendar"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_sign_in_calendar(year, month).map_err(|e| e.to_string())?
+    };
+    Ok(parse_sign_in_calendar(&v, year, month))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MakeupResult {
+    pub streak: i64,
+    pub owned: i64,
+}
+
+pub fn use_sign_makeup_card(net: Option<&Client>, date: &str) -> Result<MakeupResult, String> {
+    if fake_mode() {
+        return Ok(MakeupResult { streak: 3, owned: 0 });
+    }
+    let net = net.ok_or("离线，无法补签")?;
+    crate::net::ensure_login(net)?;
+    let v = net.use_sign_makeup_card(date).map_err(|e| e.to_string())?;
+    Ok(MakeupResult { streak: i64_of(&v, "Streak"), owned: i64_of(&v, "Owned") })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LedgerEntry {
+    pub source_label: String,
+    pub amount: i64,
+    pub balance: i64,
+    pub occurred_at: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LedgerPage {
+    pub items: Vec<LedgerEntry>,
+    pub page: i64,
+    pub total_pages: i64,
+}
+
+fn parse_ledger(v: &Value, requested_page: i64) -> LedgerPage {
+    let data = arr_of(v, "Data")
+        .into_iter()
+        .map(|it| {
+            let label = str_of(it, "SourceLabel");
+            let source = if label.is_empty() { str_of(it, "Source") } else { label };
+            LedgerEntry {
+                source_label: if source.is_empty() { "变动".to_string() } else { source },
+                amount: i64_of(it, "Amount"),
+                balance: i64_of(it, "Balance"),
+                occurred_at: date_part(&str_of(it, "OccurredAt")),
+            }
+        })
+        .collect();
+    let page = { let p = i64_of(v, "Page"); if p > 0 { p } else { requested_page.max(1) } };
+    let total = { let t = i64_of(v, "TotalPages"); if t > 0 { t } else { page } };
+    LedgerPage { items: data, page: page.max(1), total_pages: total.max(1) }
+}
+
+pub fn load_coin_log(net: Option<&Client>, page: i64, size: i64) -> Result<LedgerPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("coin_log_p{page}"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_coin_log(page, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_ledger(&v, page))
+}
+
+pub fn load_point_log(net: Option<&Client>, page: i64, size: i64) -> Result<LedgerPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("point_log_p{page}"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_point_log(page, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_ledger(&v, page))
+}
+
 // ---------------------------------------------------------------------------
 // 公告 (对照 Python `announcements.py`)
 // ---------------------------------------------------------------------------
@@ -1283,6 +1576,18 @@ pub fn load_announcement_detail(net: Option<&Client>, id: i64) -> Result<Announc
 // 消息通知 (对照 Python `account.py` `enter_notifications` 一段)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationAction {
+    OpenBook(i64),
+    OpenAnnouncement(i64),
+    OpenCommunityThread { thread_id: i64, reply_id: Option<i64> },
+    OpenDirectMessage { peer_id: i64, peer_name: String },
+}
+
+fn positive_i64(v: &Value, key: &str) -> Option<i64> {
+    Some(i64_of(v, key)).filter(|&n| n > 0)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notification {
     pub id: i64,
@@ -1290,17 +1595,38 @@ pub struct Notification {
     pub body: String,
     pub is_read: bool,
     pub created_at: String,
+    pub action: Option<NotificationAction>,
 }
 
 impl Notification {
     fn parse(v: &Value) -> Notification {
         let title = str_of(v, "Title");
+        let action_obj = obj_of(v, "Action");
+        let action_data = obj_of(action_obj, "Data");
+        let actor = obj_of(v, "Actor");
+        let action = match str_of(action_obj, "Type").as_str() {
+            "open_book" => positive_i64(action_data, "book_id").map(NotificationAction::OpenBook),
+            "open_announcement" => positive_i64(action_data, "announcement_id").map(NotificationAction::OpenAnnouncement),
+            "open_community_thread" => positive_i64(action_data, "thread_id").map(|thread_id| NotificationAction::OpenCommunityThread {
+                thread_id,
+                reply_id: positive_i64(action_data, "reply_id"),
+            }),
+            "open_direct_message" => positive_i64(action_data, "peer_user_id")
+                .or_else(|| positive_i64(action_data, "user_id"))
+                .or_else(|| positive_i64(actor, "Id"))
+                .map(|peer_id| {
+                    let name = str_of(actor, "UserName");
+                    NotificationAction::OpenDirectMessage { peer_id, peer_name: if name.is_empty() { format!("用户 #{peer_id}") } else { name } }
+                }),
+            _ => None,
+        };
         Notification {
             id: i64_of(v, "Id"),
             title: if title.is_empty() { "通知".to_string() } else { title },
             body: str_of(v, "Body"),
-            is_read: v.get("IsRead").and_then(Value::as_bool).unwrap_or(false),
+            is_read: bool_of(v, "IsRead"),
             created_at: date_part(&str_of(v, "CreatedAt")),
+            action,
         }
     }
 }
@@ -1351,14 +1677,26 @@ pub fn mark_notifications(net: Option<&Client>, ids: &[i64]) -> Result<(), Strin
     Ok(())
 }
 
+/// 标记全部未读通知已读 (`MarkNotifications { All: true }`), 覆盖未翻到的页。
+pub fn mark_all_notifications(net: Option<&Client>) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    net.mark_all_notifications().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// 积分商城 (对照 Python `account.py` `enter_shop` / `handle_shop`)
+// 积分商城与我的道具 (对照网页版 `services/shop`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShopItem {
     pub key: String,
     pub name: String,
+    pub description: String,
     pub price: i64,
     pub owned: i64,
 }
@@ -1367,8 +1705,43 @@ impl ShopItem {
     fn parse(v: &Value) -> ShopItem {
         let name = str_of(v, "Name");
         let key = str_of(v, "Key");
-        ShopItem { key: key.clone(), name: if name.is_empty() { key } else { name }, price: i64_of(v, "Price"), owned: i64_of(v, "Owned") }
+        ShopItem {
+            key: key.clone(),
+            name: if name.is_empty() { key } else { name },
+            description: str_of(v, "Description"),
+            price: i64_of(v, "Price"),
+            owned: i64_of(v, "Owned"),
+        }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnedItem {
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub quantity: i64,
+    pub usable: bool,
+}
+
+impl OwnedItem {
+    fn parse(v: &Value) -> OwnedItem {
+        let name = str_of(v, "Name");
+        let key = str_of(v, "Key");
+        OwnedItem {
+            key: key.clone(),
+            name: if name.is_empty() { key } else { name },
+            description: str_of(v, "Description"),
+            quantity: i64_of(v, "Quantity"),
+            usable: v.get("Usable").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UseItemResult {
+    pub owned: i64,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1387,6 +1760,18 @@ fn parse_shop(v: &Value) -> Shop {
         Value::Array(items) => Shop { coin: 0, items: items.iter().map(ShopItem::parse).collect() },
         _ => Shop::default(),
     }
+}
+
+fn parse_owned_items(v: &Value) -> Vec<OwnedItem> {
+    let items = match v {
+        Value::Object(_) => {
+            let a = arr_of(v, "Data");
+            if a.is_empty() { arr_of(v, "Items") } else { a }
+        }
+        Value::Array(items) => items.iter().collect(),
+        _ => Vec::new(),
+    };
+    items.into_iter().map(OwnedItem::parse).filter(|it| it.quantity > 0).collect()
 }
 
 /// 商城商品 + 当前金币 (对照 `GetShop`); 需要登录。
@@ -1412,6 +1797,41 @@ pub fn buy_shop_item(net: Option<&Client>, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 持有的道具 (`GetMyItems`); 需要登录。
+pub fn load_my_items(net: Option<&Client>) -> Result<Vec<OwnedItem>, String> {
+    let v = if fake_mode() {
+        load_fake("my_items")?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_my_items().map_err(|e| e.to_string())?
+    };
+    Ok(parse_owned_items(&v))
+}
+
+/// 使用无需额外参数的道具 (`UseShopItem`); 需要登录。
+pub fn use_shop_item(net: Option<&Client>, key: &str) -> Result<UseItemResult, String> {
+    if fake_mode() {
+        return Ok(UseItemResult { owned: 0, message: "已使用道具".to_string() });
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    let v = net.use_shop_item(key).map_err(|e| e.to_string())?;
+    Ok(UseItemResult { owned: i64_of(&v, "Owned"), message: str_of(&v, "Message") })
+}
+
+/// 使用改名卡 (`UseRenameCard`); 需要登录。
+pub fn use_rename_card(net: Option<&Client>, user_name: &str) -> Result<String, String> {
+    if fake_mode() {
+        return Ok(user_name.to_string());
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    let v = net.use_rename_card(user_name).map_err(|e| e.to_string())?;
+    let name = str_of(&v, "UserName");
+    Ok(if name.is_empty() { user_name.to_string() } else { name })
+}
+
 // ---------------------------------------------------------------------------
 // 评论 (对照 Python `announcements.py` `render_comments`: `{Users, Commentaries, Data}`)
 // ---------------------------------------------------------------------------
@@ -1419,9 +1839,13 @@ pub fn buy_shop_item(net: Option<&Client>, key: &str) -> Result<(), String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comment {
     pub id: i64,
+    pub parent_id: i64,
+    pub user_id: i64,
     pub user_name: String,
+    pub reply_to_name: String,
     pub content: String,
     pub created_at: String,
+    pub can_delete: bool,
     pub replies: Vec<Comment>,
 }
 
@@ -1432,7 +1856,7 @@ pub struct CommentsPage {
     pub total_pages: i64,
 }
 
-fn parse_comments(v: &Value, requested_page: i64) -> CommentsPage {
+fn parse_comments(v: &Value, requested_page: i64, current_user_id: i64) -> CommentsPage {
     let users = obj_of(v, "Users");
     let commentaries = obj_of(v, "Commentaries");
     let rows = arr_of(v, "Data");
@@ -1441,9 +1865,18 @@ fn parse_comments(v: &Value, requested_page: i64) -> CommentsPage {
         .filter_map(|row| {
             let id = i64_of(row, "Id");
             let commentary = commentaries.get(id.to_string().as_str()).unwrap_or(row);
-            // 每条顶层评论一个 seen 集合: 回复引用自己或互相引用 (服务器数据) 时不会无限递归
+            // 每条顶层评论一个 seen 集合: 网页端把回复放在 Data[].Reply, 旧数据在 Commentaries[].Replies, 两者都读并用 seen 去重。
             let mut seen = std::collections::HashSet::from([id]);
-            Some(comment_from_commentary_full(id, commentary, users, commentaries, 0, &mut seen))
+            let row_reply_ids = arr_of(row, "Reply");
+            let mut c = comment_from_commentary_full(id, id, commentary, users, commentaries, current_user_id, 0, &mut seen);
+            for rid in row_reply_ids {
+                let Some(rid) = rid.as_i64().or_else(|| rid.as_str().and_then(|s| s.parse().ok())) else { continue };
+                let Some(rc) = commentaries.get(rid.to_string().as_str()) else { continue };
+                if seen.insert(rid) {
+                    c.replies.push(comment_from_commentary_full(rid, id, rc, users, commentaries, current_user_id, 1, &mut seen));
+                }
+            }
+            Some(c)
         })
         .collect();
     let page = { let p = i64_of(v, "Page"); if p > 0 { p } else { requested_page.max(1) } };
@@ -1454,34 +1887,53 @@ fn parse_comments(v: &Value, requested_page: i64) -> CommentsPage {
 /// 回复的最大嵌套层数 (界面只画一层回复; 防止服务器数据里极深的回复链撑爆工作线程栈)。
 const MAX_REPLY_DEPTH: usize = 8;
 
-/// 同 [`comment_from_commentary`], 但 `Replies` 引用的子评论从 `commentaries` 映射解析 (支持递归)。
-/// `seen` 记录这棵评论树里已出现的 id: 每条评论最多出现一次, 环引用被跳过。
 fn comment_from_commentary_full(
     id: i64,
+    parent_id: i64,
     commentary: &Value,
     users: &Value,
     commentaries: &Value,
+    current_user_id: i64,
     depth: usize,
     seen: &mut std::collections::HashSet<i64>,
 ) -> Comment {
     let user_id = i64_of(commentary, "UserId");
     let user = users.get(user_id.to_string().as_str());
     let user_name = user.map(|u| str_of(u, "UserName")).filter(|s| !s.is_empty()).unwrap_or_else(|| "用户".to_string());
+    let reply_to_name = positive_i64(commentary, "ReplyId")
+        .and_then(|rid| commentaries.get(rid.to_string().as_str()))
+        .and_then(|target| positive_i64(target, "UserId"))
+        .and_then(|uid| users.get(uid.to_string().as_str()))
+        .map(|u| str_of(u, "UserName"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
     let mut replies = Vec::new();
     if depth < MAX_REPLY_DEPTH {
         for rid in arr_of(commentary, "Replies") {
             let Some(rid) = rid.as_i64().or_else(|| rid.as_str().and_then(|s| s.parse().ok())) else { continue };
             let Some(rc) = commentaries.get(rid.to_string().as_str()) else { continue };
             if seen.insert(rid) {
-                replies.push(comment_from_commentary_full(rid, rc, users, commentaries, depth + 1, seen));
+                replies.push(comment_from_commentary_full(rid, parent_id, rc, users, commentaries, current_user_id, depth + 1, seen));
             }
         }
     }
-    Comment { id, user_name, content: html_to_paragraphs(&str_of(commentary, "Content")).join("\n"), created_at: date_part(&str_of(commentary, "CreatedAt")), replies }
+    let can_delete = bool_of(commentary, "CanEdit") || (current_user_id > 0 && user_id == current_user_id);
+    Comment {
+        id,
+        parent_id,
+        user_id,
+        user_name,
+        reply_to_name,
+        content: html_to_paragraphs(&str_of(commentary, "Content")).join("\n"),
+        created_at: date_part(&str_of(commentary, "CreatedAt")),
+        can_delete,
+        replies,
+    }
 }
 
 /// 评论列表 (对照 `GetComments`); Python 在跳转前要求已登录, 这里同样要求。
 pub fn load_comments(net: Option<&Client>, comment_type: &str, target_id: i64, page: i64) -> Result<CommentsPage, String> {
+    let current_user_id = net.map(Client::user_id).unwrap_or(0);
     let v = if fake_mode() {
         load_fake(&format!("comments_{}_{}_p{}", comment_type.to_ascii_lowercase(), target_id, page))?
     } else {
@@ -1489,7 +1941,37 @@ pub fn load_comments(net: Option<&Client>, comment_type: &str, target_id: i64, p
         crate::net::ensure_login(net)?;
         net.get_comments(comment_type, target_id, page).map_err(|e| e.to_string())?
     };
-    Ok(parse_comments(&v, page))
+    Ok(parse_comments(&v, page, current_user_id))
+}
+
+pub fn post_comment(net: Option<&Client>, comment_type: &str, target_id: i64, content: &str) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法发送")?;
+    crate::net::ensure_login(net)?;
+    net.post_comment(comment_type, target_id, content).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn reply_comment(net: Option<&Client>, comment_type: &str, target_id: i64, content: &str, parent_id: i64, reply_id: Option<i64>) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法回复")?;
+    crate::net::ensure_login(net)?;
+    net.reply_comment(comment_type, target_id, content, parent_id, reply_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_comment(net: Option<&Client>, id: i64) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法删除")?;
+    crate::net::ensure_login(net)?;
+    net.delete_comment(id).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,6 +1988,398 @@ pub fn load_books_by_series(net: Option<&Client>, series_name: &str, page: i64, 
         net.get_books_by_series(series_name, page, size, "latest", filters.ignore_japanese, filters.ignore_ai).map_err(|e| e.to_string())?
     };
     Ok(parse_list_page(&v, page))
+}
+
+// ---------------------------------------------------------------------------
+// 社区论坛 (对照网页版 `services/forum/community.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForumBoard {
+    pub key: String,
+    pub title: String,
+    pub today_posts: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForumThreadItem {
+    pub id: i64,
+    pub board_key: String,
+    pub board_name: String,
+    pub title: String,
+    pub excerpt: String,
+    pub author_name: String,
+    pub published_at: String,
+    pub replies: i64,
+    pub views: i64,
+    pub likes: i64,
+    pub featured: bool,
+    pub pinned: bool,
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ForumFeedPage {
+    pub boards: Vec<ForumBoard>,
+    pub items: Vec<ForumThreadItem>,
+    pub page: i64,
+    pub total_pages: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForumReply {
+    pub id: i64,
+    pub author_id: i64,
+    pub author_name: String,
+    pub reply_to_name: String,
+    pub content: String,
+    pub published_at: String,
+    pub likes: i64,
+    pub can_delete: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ForumDetail {
+    pub board_name: String,
+    pub title: String,
+    pub author_name: String,
+    pub published_at: String,
+    pub paragraphs: Vec<String>,
+    pub likes: i64,
+    pub liked: bool,
+    pub favorites: i64,
+    pub favorited: bool,
+    pub replies_count: i64,
+    pub views: i64,
+    pub locked: bool,
+    pub replies: Vec<ForumReply>,
+    pub reply_page: i64,
+    pub reply_total_pages: i64,
+}
+
+impl ForumThreadItem {
+    fn parse(v: &Value) -> ForumThreadItem {
+        let title = str_of(v, "Title");
+        let id = i64_of(v, "Id");
+        let author = str_of(v, "AuthorName");
+        ForumThreadItem {
+            id,
+            board_key: str_of(v, "BoardKey"),
+            board_name: str_of(v, "BoardName"),
+            title: if title.is_empty() { format!("帖子 #{id}") } else { title },
+            excerpt: str_of(v, "Excerpt"),
+            author_name: if author.is_empty() || bool_of(v, "AuthorIsDeleted") { "已注销用户".to_string() } else { author },
+            published_at: date_part(&str_of(v, "PublishedAt")),
+            replies: i64_of(v, "Replies"),
+            views: i64_of(v, "Views"),
+            likes: i64_of(v, "Likes"),
+            featured: bool_of(v, "Featured"),
+            pinned: bool_of(v, "Pinned"),
+            locked: bool_of(v, "Locked"),
+        }
+    }
+}
+
+fn parse_forum_reply(v: &Value, current_user_id: i64, out: &mut Vec<ForumReply>) {
+    let id = i64_of(v, "Id");
+    let author_id = i64_of(v, "AuthorId");
+    let author = str_of(v, "AuthorName");
+    let reply_to = obj_of(v, "ReplyTo");
+    let reply_to_name = if reply_to.is_object() {
+        let n = str_of(reply_to, "AuthorName");
+        if n.is_empty() || bool_of(reply_to, "AuthorIsDeleted") { "原用户".to_string() } else { n }
+    } else {
+        String::new()
+    };
+    let can_delete = bool_of(v, "CanDelete") || (current_user_id > 0 && author_id == current_user_id);
+    out.push(ForumReply {
+        id,
+        author_id,
+        author_name: if author.is_empty() || bool_of(v, "AuthorIsDeleted") { "已注销用户".to_string() } else { author },
+        reply_to_name,
+        content: html_to_paragraphs(&str_of(v, "Content")).join("\n"),
+        published_at: date_part(&str_of(v, "PublishedAt")),
+        likes: i64_of(v, "Likes"),
+        can_delete,
+    });
+    for child in arr_of(v, "ChildReplies") {
+        parse_forum_reply(child, current_user_id, out);
+    }
+}
+
+fn parse_forum_feed(v: &Value, requested_page: i64) -> ForumFeedPage {
+    let boards = arr_of(v, "Boards")
+        .into_iter()
+        .map(|b| ForumBoard { key: str_of(b, "Key"), title: str_of(b, "Title"), today_posts: i64_of(b, "TodayPosts") })
+        .filter(|b| !b.key.is_empty() && b.key != "all")
+        .collect();
+    let page_obj = obj_of(v, "FeedPage");
+    let page = { let p = i64_of(page_obj, "Page"); if p > 0 { p } else { requested_page.max(1) } };
+    let total = { let t = i64_of(page_obj, "TotalPages"); if t > 0 { t } else { page } };
+    let items = arr_of(v, "Feed").into_iter().map(ForumThreadItem::parse).collect();
+    ForumFeedPage { boards, items, page: page.max(1), total_pages: total.max(1) }
+}
+
+fn parse_forum_detail(v: &Value, requested_reply_page: i64, current_user_id: i64) -> ForumDetail {
+    let head = ForumThreadItem::parse(v);
+    let page_obj = obj_of(v, "RepliesPage");
+    let reply_page = { let p = i64_of(page_obj, "Page"); if p > 0 { p } else { requested_reply_page.max(1) } };
+    let reply_total = { let t = i64_of(page_obj, "TotalPages"); if t > 0 { t } else { reply_page } };
+    let mut replies = Vec::new();
+    for r in arr_of(v, "ReplyItems") {
+        parse_forum_reply(r, current_user_id, &mut replies);
+    }
+    ForumDetail {
+        board_name: head.board_name,
+        title: head.title,
+        author_name: head.author_name,
+        published_at: head.published_at,
+        paragraphs: html_to_paragraphs(&str_of(v, "Content")),
+        likes: head.likes,
+        liked: bool_of(v, "Liked"),
+        favorites: i64_of(v, "Favorites"),
+        favorited: bool_of(v, "Favorited"),
+        replies_count: head.replies,
+        views: head.views,
+        locked: head.locked,
+        replies,
+        reply_page: reply_page.max(1),
+        reply_total_pages: reply_total.max(1),
+    }
+}
+
+pub fn plain_to_html(text: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("<p>{}</p>", esc(l)))
+        .collect::<String>()
+}
+
+pub fn load_community_home(net: Option<&Client>, board_key: &str, order: &str, page: i64, size: i64) -> Result<ForumFeedPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("community_home_{board_key}_{order}_p{page}")).or_else(|_| load_fake("community_home"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        net.get_community_home(board_key, order, page, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_forum_feed(&v, page))
+}
+
+pub fn load_community_feed(net: Option<&Client>, board_key: &str, order: &str, page: i64, size: i64) -> Result<ForumFeedPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("community_feed_{board_key}_{order}_p{page}")).or_else(|_| load_fake("community_home"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        net.get_community_feed(board_key, order, page, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_forum_feed(&v, page))
+}
+
+pub fn load_community_thread(net: Option<&Client>, thread_id: i64, reply_page: i64, reply_size: i64, focus_reply_id: Option<i64>) -> Result<ForumDetail, String> {
+    let current_user_id = net.map(Client::user_id).unwrap_or(0);
+    let v = if fake_mode() {
+        load_fake(&format!("community_thread_{thread_id}_p{reply_page}")).or_else(|_| load_fake("community_thread"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        net.get_community_thread(thread_id, reply_page, reply_size, reply_page == 1, focus_reply_id).map_err(|e| e.to_string())?
+    };
+    Ok(parse_forum_detail(&v, reply_page, current_user_id))
+}
+
+pub fn create_community_thread(net: Option<&Client>, board_key: &str, title: &str, body_plain: &str) -> Result<i64, String> {
+    if fake_mode() {
+        return Ok(1);
+    }
+    let net = net.ok_or("离线，无法发帖")?;
+    crate::net::ensure_login(net)?;
+    let v = net.create_community_thread(board_key, title, &plain_to_html(body_plain)).map_err(|e| e.to_string())?;
+    Ok(i64_of(&v, "Id"))
+}
+
+pub fn create_community_reply(net: Option<&Client>, thread_id: i64, content: &str, reply_to_id: Option<i64>) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法回复")?;
+    crate::net::ensure_login(net)?;
+    net.create_community_reply(thread_id, content, reply_to_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_community_reply(net: Option<&Client>, reply_id: i64) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法删除")?;
+    crate::net::ensure_login(net)?;
+    net.delete_community_reply(reply_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn toggle_community_like(net: Option<&Client>, thread_id: i64) -> Result<(bool, i64), String> {
+    if fake_mode() {
+        return Ok((true, 1));
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    let v = net.toggle_community_thread_like(thread_id).map_err(|e| e.to_string())?;
+    Ok((bool_of(&v, "Liked"), i64_of(&v, "Likes")))
+}
+
+pub fn toggle_community_favorite(net: Option<&Client>, thread_id: i64) -> Result<(bool, i64), String> {
+    if fake_mode() {
+        return Ok((true, 1));
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    let v = net.toggle_community_thread_favorite(thread_id).map_err(|e| e.to_string())?;
+    Ok((bool_of(&v, "Favorited"), i64_of(&v, "Favorites")))
+}
+
+// ---------------------------------------------------------------------------
+// 站内私信 (对照网页版 `services/direct-message`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DmConversation {
+    pub peer_id: i64,
+    pub peer_name: String,
+    pub peer_deleted: bool,
+    pub last_message_id: i64,
+    pub last_content: String,
+    pub last_at: String,
+    pub unread_count: i64,
+    pub is_blocked_by_me: bool,
+    pub can_send: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DmConversationsPage {
+    pub items: Vec<DmConversation>,
+    pub has_more: bool,
+    pub next_before_id: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DmMessage {
+    pub id: i64,
+    pub sender_id: i64,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DmMessagesPage {
+    pub peer_name: String,
+    pub items: Vec<DmMessage>,
+    pub has_more: bool,
+    pub next_before_id: i64,
+    pub unread_count: i64,
+    pub is_blocked_by_me: bool,
+    pub can_send: bool,
+}
+
+fn parse_dm_conversations(v: &Value) -> DmConversationsPage {
+    let items = arr_of(v, "Items")
+        .into_iter()
+        .map(|it| {
+            let peer = obj_of(it, "Peer");
+            let last = obj_of(it, "LastMessage");
+            let pid = i64_of(peer, "Id");
+            let pname = str_of(peer, "UserName");
+            let deleted = bool_of(peer, "IsDeleted");
+            DmConversation {
+                peer_id: pid,
+                peer_name: if deleted || pname.is_empty() { format!("用户 #{pid}") } else { pname },
+                peer_deleted: deleted,
+                last_message_id: i64_of(last, "Id"),
+                last_content: str_of(last, "Content"),
+                last_at: date_part(&str_of(last, "CreatedAt")),
+                unread_count: i64_of(it, "UnreadCount").max(0),
+                is_blocked_by_me: bool_of(it, "IsBlockedByMe"),
+                can_send: get(it, "CanSend").and_then(Value::as_bool).unwrap_or(true),
+            }
+        })
+        .collect();
+    DmConversationsPage { items, has_more: bool_of(v, "HasMore"), next_before_id: i64_of(v, "NextBeforeMessageId") }
+}
+
+fn parse_dm_messages(v: &Value, peer_id: i64) -> DmMessagesPage {
+    let peer = obj_of(v, "Peer");
+    let pid = positive_i64(peer, "Id").unwrap_or(peer_id);
+    let pname = str_of(peer, "UserName");
+    let items = arr_of(v, "Items")
+        .into_iter()
+        .map(|m| DmMessage {
+            id: i64_of(m, "Id"),
+            sender_id: i64_of(m, "SenderId"),
+            content: str_of(m, "Content"),
+            created_at: date_part(&str_of(m, "CreatedAt")),
+        })
+        .collect();
+    DmMessagesPage {
+        peer_name: if bool_of(peer, "IsDeleted") || pname.is_empty() { format!("用户 #{pid}") } else { pname },
+        items,
+        has_more: bool_of(v, "HasMore"),
+        next_before_id: i64_of(v, "NextBeforeMessageId"),
+        unread_count: i64_of(v, "UnreadCount").max(0),
+        is_blocked_by_me: bool_of(v, "IsBlockedByMe"),
+        can_send: get(v, "CanSend").and_then(Value::as_bool).unwrap_or(true),
+    }
+}
+
+pub fn load_dm_conversations(net: Option<&Client>, before_id: Option<i64>, size: i64) -> Result<DmConversationsPage, String> {
+    let v = if fake_mode() {
+        load_fake("dm_conversations")?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_direct_conversations(before_id, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_dm_conversations(&v))
+}
+
+pub fn load_dm_messages(net: Option<&Client>, peer_id: i64, before_id: Option<i64>, size: i64) -> Result<DmMessagesPage, String> {
+    let v = if fake_mode() {
+        load_fake(&format!("dm_messages_{peer_id}")).or_else(|_| load_fake("dm_messages"))?
+    } else {
+        let net = net.ok_or("离线，无法加载")?;
+        crate::net::ensure_login(net)?;
+        net.get_direct_messages(peer_id, before_id, size).map_err(|e| e.to_string())?
+    };
+    Ok(parse_dm_messages(&v, peer_id))
+}
+
+pub fn send_dm(net: Option<&Client>, peer_id: i64, client_msg_id: &str, content: &str) -> Result<(), String> {
+    if fake_mode() {
+        return Ok(());
+    }
+    let net = net.ok_or("离线，无法发送")?;
+    crate::net::ensure_login(net)?;
+    net.send_direct_message(peer_id, client_msg_id, content).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn mark_dm_read(net: Option<&Client>, peer_id: i64, through_id: i64) -> Result<(), String> {
+    if fake_mode() || through_id <= 0 {
+        return Ok(());
+    }
+    let net = net.ok_or("离线")?;
+    crate::net::ensure_login(net)?;
+    net.mark_direct_messages_read(peer_id, through_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn set_dm_block(net: Option<&Client>, peer_id: i64, blocked: bool) -> Result<(bool, bool), String> {
+    if fake_mode() {
+        return Ok((blocked, !blocked));
+    }
+    let net = net.ok_or("离线，无法操作")?;
+    crate::net::ensure_login(net)?;
+    let v = net.set_direct_message_block(peer_id, blocked).map_err(|e| e.to_string())?;
+    Ok((bool_of(&v, "IsBlockedByMe"), get(&v, "CanSend").and_then(Value::as_bool).unwrap_or(!blocked)))
 }
 
 #[cfg(test)]
@@ -1595,12 +2469,12 @@ mod tests {
     #[test]
     fn shelf_levels_follow_last_parent_and_index() {
         let s = shelf_fixture();
-        let root = s.level(None);
+        let root = s.level(None, ShelfFilter::All);
         assert_eq!(root.len(), 3);
         assert!(matches!(&root[0], ShelfEntry::Folder { id, title, count: 1 } if id == "f1" && title == "存档"));
         assert!(matches!(&root[1], ShelfEntry::Book(b) if b.id == 5));
         assert!(matches!(&root[2], ShelfEntry::Book(b) if b.id == 3));
-        let inner = s.level(Some("f1"));
+        let inner = s.level(Some("f1"), ShelfFilter::All);
         assert!(matches!(inner.as_slice(), [ShelfEntry::Book(b)] if b.id == 9));
         assert_eq!(s.folder_title("f1"), "存档");
     }
@@ -1618,8 +2492,33 @@ mod tests {
         ]});
         let s = ShelfData { raw: shelf_items(&v), books: Default::default() };
         let counts = |level: Vec<ShelfEntry>| level.into_iter().filter_map(|e| if let ShelfEntry::Folder { id, count, .. } = e { Some((id, count)) } else { None }).collect::<Vec<_>>();
-        assert_eq!(counts(s.level(None)), vec![("a".to_string(), 2), ("c".to_string(), 0)]);
-        assert_eq!(counts(s.level(Some("a"))), vec![("b".to_string(), 2)]);
+        assert_eq!(counts(s.level(None, ShelfFilter::All)), vec![("a".to_string(), 2), ("c".to_string(), 0)]);
+        assert_eq!(counts(s.level(Some("a"), ShelfFilter::All)), vec![("b".to_string(), 2)]);
+    }
+
+    #[test]
+    fn shelf_filter_recursively_hides_empty_folders() {
+        let v = json!({"data": [
+            {"id": "a", "type": "FOLDER", "index": 0, "parents": [], "title": "大夹"},
+            {"id": "b", "type": "FOLDER", "index": 0, "parents": ["a"], "title": "子夹"},
+            {"id": 1, "type": "NOVEL", "index": 1, "parents": ["a"]},
+            {"id": 2, "type": "COMIC", "index": 0, "parents": ["a", "b"]},
+            {"id": 3, "type": "NOVEL", "index": 1, "parents": ["a", "b"]},
+            {"id": "c", "type": "FOLDER", "index": 1, "parents": [], "title": "纯小说"},
+            {"id": 4, "type": "NOVEL", "index": 0, "parents": ["c"]},
+        ]});
+        let book = |id: i64, comic: bool| (id, BookItem { id, title: format!("b{id}"), comic, ..Default::default() });
+        let s = ShelfData { raw: shelf_items(&v), books: [book(1, false), book(2, true), book(3, false), book(4, false)].into_iter().collect() };
+        // 只看漫画: c 没有漫画被隐藏, a 计数只含子夹 b (不含小说 1), b 计数只含漫画 2
+        let root_comic = s.level(None, ShelfFilter::Comic);
+        assert!(matches!(root_comic.as_slice(), [ShelfEntry::Folder { id, count: 1, .. }] if id == "a"));
+        let a_comic = s.level(Some("a"), ShelfFilter::Comic);
+        assert!(matches!(a_comic.as_slice(), [ShelfEntry::Folder { id, count: 1, .. }] if id == "b"));
+        let b_comic = s.level(Some("b"), ShelfFilter::Comic);
+        assert!(matches!(b_comic.as_slice(), [ShelfEntry::Book(b)] if b.id == 2));
+        // 只看小说: a 和 c 都含小说
+        let root_novel = s.level(None, ShelfFilter::Novel);
+        assert_eq!(root_novel.len(), 2);
     }
 
     /// 书目元数据按 id 缓存: 第二次进入书架只给新出现的书请求; 过期后重新请求; 写回后不再复用整张书架。
@@ -1636,7 +2535,7 @@ mod tests {
             requested.borrow_mut().push(ids.to_vec());
             Ok(ids.iter().filter(|&&id| id != 99).map(|&id| BookItem { id, title: format!("b{id}"), ..Default::default() }).collect())
         };
-        let titles = |d: &ShelfData| d.level(None).into_iter().map(|e| if let ShelfEntry::Book(b) = e { b.title } else { String::new() }).collect::<Vec<_>>();
+        let titles = |d: &ShelfData| d.level(None, ShelfFilter::All).into_iter().map(|e| if let ShelfEntry::Book(b) = e { b.title } else { String::new() }).collect::<Vec<_>>();
 
         let d = load_shelf_in(&cache, t0, || Ok(shelf(&[1, 2, 99])), books).unwrap();
         assert_eq!(titles(&d), ["b1", "b2"]);
@@ -1798,12 +2697,13 @@ mod tests {
 
     #[test]
     fn my_info_parses_growth() {
-        let v = json!({"UserName": "小明", "Level": 3, "Growth": {"Coin": 10, "SignStreak": 2, "TodaySigned": true}});
+        let v = json!({"UserName": "小明", "Level": 3, "UnreadNotificationCount": 4, "Growth": {"Coin": 10, "SignStreak": 2, "TodaySigned": true}});
         let m = MyInfo::parse(&v);
         assert_eq!(m.user_name, "小明");
         assert_eq!(m.level, 3);
         assert_eq!(m.coin, 10);
         assert!(m.today_signed);
+        assert_eq!(m.unread_notifications, 4);
     }
 
     #[test]
@@ -1844,11 +2744,26 @@ mod tests {
 
     #[test]
     fn shop_parses_items_and_coin_at_top_level() {
-        let v = json!({"Coin": 42, "Items": [{"Key": "k1", "Name": "道具甲", "Price": 10, "Owned": 1}]});
+        let v = json!({"Coin": 42, "Items": [{"Key": "k1", "Name": "道具甲", "Description": "说明", "Price": 10, "Owned": 1}]});
         let shop = parse_shop(&v);
         assert_eq!(shop.coin, 42);
         assert_eq!(shop.items.len(), 1);
         assert_eq!(shop.items[0].name, "道具甲");
+        assert_eq!(shop.items[0].description, "说明");
+    }
+
+    #[test]
+    fn owned_items_default_usable_to_false_and_skip_zero_quantity() {
+        let v = json!({"Data": [
+            {"Key": "comic_quota_50", "Name": "漫画额度卡", "Description": "+50", "Quantity": 2, "Usable": true},
+            {"Key": "rename_card", "Name": "改名卡", "Description": "改一次名字", "Quantity": 1},
+            {"Key": "empty", "Name": "已用完", "Quantity": 0, "Usable": true}
+        ]});
+        let items = parse_owned_items(&v);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].usable);
+        assert!(!items[1].usable);
+        assert_eq!(items[1].key, "rename_card");
     }
 
     #[test]
@@ -1861,7 +2776,7 @@ mod tests {
             },
             "Data": [{"Id": 1}],
         });
-        let page = parse_comments(&v, 1);
+        let page = parse_comments(&v, 1, 0);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].user_name, "甲");
         assert_eq!(page.items[0].content, "评论内容");
@@ -1876,7 +2791,7 @@ mod tests {
             "Commentaries": {"1": {"UserId": 1, "Content": "x", "Replies": [1, 2]}, "2": {"UserId": 1, "Content": "y", "Replies": ["2"]}},
             "Data": [{"Id": 1}],
         });
-        let page = parse_comments(&v, 1);
+        let page = parse_comments(&v, 1, 0);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].replies.len(), 1);
         assert_eq!(page.items[0].replies[0].id, 2);
@@ -1891,7 +2806,7 @@ mod tests {
             "Commentaries": {"1": {"UserId": 1, "Content": "a", "Replies": [2]}, "2": {"UserId": 1, "Content": "b", "Replies": [1]}},
             "Data": [{"Id": 1}, {"Id": 2}],
         });
-        let page = parse_comments(&v, 1);
+        let page = parse_comments(&v, 1, 0);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].replies.len(), 1);
         assert!(page.items[0].replies[0].replies.is_empty());
@@ -1903,7 +2818,101 @@ mod tests {
     #[test]
     fn comments_fallback_user_name_when_missing() {
         let v = json!({"Users": {}, "Commentaries": {"1": {"UserId": 1, "Content": "x"}}, "Data": [{"Id": 1}]});
-        let page = parse_comments(&v, 1);
+        let page = parse_comments(&v, 1, 0);
         assert_eq!(page.items[0].user_name, "用户");
+    }
+
+    #[test]
+    fn comments_parse_upstream_data_reply_and_can_delete() {
+        let v = json!({
+            "Users": {"9": {"UserName": "甲"}, "10": {"UserName": "乙"}},
+            "Commentaries": {
+                "1": {"UserId": 9, "Content": "主评", "CreatedAt": "2026-10-01", "CanEdit": false},
+                "2": {"UserId": 10, "Content": "回复", "CreatedAt": "2026-10-02", "ReplyId": 1, "CanEdit": true}
+            },
+            "Data": [{"Id": 1, "Reply": [2]}]
+        });
+        let page = parse_comments(&v, 1, 9);
+        assert!(page.items[0].can_delete);
+        assert_eq!(page.items[0].replies.len(), 1);
+        assert_eq!(page.items[0].replies[0].reply_to_name, "甲");
+        assert!(page.items[0].replies[0].can_delete);
+    }
+
+    #[test]
+    fn book_info_and_my_info_parse_new_fields() {
+        let info = BookInfo::parse(&json!({
+            "Book": {"Id": 5, "Title": "卷一", "CanDownload": true, "DownloadCost": 15}
+        }));
+        assert!(info.can_download);
+        assert_eq!(info.download_cost, 15);
+
+        let me = MyInfo::parse(&json!({
+            "UserName": "u", "Level": 4, "UnreadDirectMessageCount": 3,
+            "Growth": {"Coin": 9, "Exp": 120, "ComicQuota": 50, "ComicQuotaToday": 12, "CurrentLevelExp": 100, "NextLevelExp": 250}
+        }));
+        assert_eq!((me.exp, me.comic_quota, me.comic_quota_today, me.current_level_exp, me.next_level_exp, me.unread_direct_messages), (120, 50, 12, 100, Some(250), 3));
+    }
+
+    #[test]
+    fn notification_parses_action_targets() {
+        let book = Notification::parse(&json!({"Id": 1, "Action": {"Type": "open_book", "Data": {"book_id": 42}}}));
+        assert_eq!(book.action, Some(NotificationAction::OpenBook(42)));
+        let ann = Notification::parse(&json!({"Id": 2, "Action": {"Type": "open_announcement", "Data": {"announcement_id": 8}}}));
+        assert_eq!(ann.action, Some(NotificationAction::OpenAnnouncement(8)));
+        let thread = Notification::parse(&json!({"Id": 3, "Action": {"Type": "open_community_thread", "Data": {"thread_id": 9, "reply_id": 77}}}));
+        assert_eq!(thread.action, Some(NotificationAction::OpenCommunityThread { thread_id: 9, reply_id: Some(77) }));
+        let unknown = Notification::parse(&json!({"Id": 4, "Action": {"Type": "other", "Data": {}}}));
+        assert_eq!(unknown.action, None);
+    }
+
+    #[test]
+    fn shelf_pin_top_and_batch_ops_preserve_invariants() {
+        let raw = shelf_fixture().raw;
+        let pinned = pinned_top(raw.clone(), &ShelfRef::Book(3)).unwrap();
+        assert_eq!(pinned.iter().find(|it| it["id"] == 3).unwrap()["index"], 0);
+        let p: Vec<String> = vec!["f1".into()];
+        let batch_moved = moved_many(raw.clone(), &[ShelfRef::Book(5), ShelfRef::Book(3)], &p).unwrap();
+        assert_eq!(batch_moved.iter().find(|it| it["id"] == 5).unwrap()["index"], 0);
+        assert_eq!(batch_moved.iter().find(|it| it["id"] == 3).unwrap()["index"], 1);
+        let removed = removed_many(raw, &[ShelfRef::Book(5), ShelfRef::Folder("f1".into())]);
+        assert!(!removed.iter().any(|it| it["id"] == 5 || it["id"] == "f1"));
+        assert!(removed.iter().any(|it| it["id"] == 9));
+    }
+
+    #[test]
+    fn series_calendar_ledger_forum_and_dm_parse() {
+        let sl = parse_series_list(&json!({"Data": [{"Name": "物语", "Count": 6, "LastUpdatedAt": "2026-10-10"}], "Page": 1, "TotalPages": 2}), 1);
+        assert_eq!((sl.items[0].name.as_str(), sl.items[0].count, sl.total_pages), ("物语", 6, 2));
+
+        let cal = parse_sign_in_calendar(&json!({"Year": 2026, "Month": 12, "Days": [{"SignDate": "2026-12-03T00:00:00Z", "Streak": 2, "Reward": 5}]}), 2026, 12);
+        assert_eq!((cal.days.len(), cal.days[0].day, cal.days[0].streak), (1, 3, 2));
+
+        let ledger = parse_ledger(&json!({"Page": 1, "TotalPages": 1, "Data": [{"SourceLabel": "下载消费", "Amount": -10, "Balance": 30, "OccurredAt": "2026-12-01"}]}), 1);
+        assert_eq!((ledger.items[0].amount, ledger.items[0].balance), (-10, 30));
+
+        assert_eq!(plain_to_html("第一行\n\n<script>"), "<p>第一行</p><p>&lt;script&gt;</p>");
+        let feed = parse_forum_feed(&json!({
+            "Boards": [{"Key": "all", "Title": "全部"}, {"Key": "chat", "Title": "杂谈", "TodayPosts": 2}],
+            "Feed": [{"Id": 7, "BoardKey": "chat", "BoardName": "杂谈", "Title": "测试帖", "AuthorName": "某人", "Replies": 1, "Pinned": true}],
+            "FeedPage": {"Page": 1, "TotalPages": 1}
+        }), 1);
+        assert_eq!((feed.boards.len(), feed.items[0].pinned, feed.items[0].replies), (1, true, 1));
+
+        let detail = parse_forum_detail(&json!({
+            "Id": 7, "BoardName": "杂谈", "Title": "测试帖", "AuthorName": "某人", "Content": "<p>正文</p>",
+            "Liked": true, "Likes": 3, "RepliesPage": {"Page": 1, "TotalPages": 1},
+            "ReplyItems": [{"Id": 10, "AuthorId": 2, "AuthorName": "乙", "Content": "顶", "ChildReplies": [
+                {"Id": 11, "AuthorId": 3, "AuthorName": "丙", "Content": "同意", "ReplyTo": {"Id": 10, "AuthorName": "乙"}}
+            ]}]
+        }), 1, 3);
+        assert_eq!(detail.replies.len(), 2);
+        assert!(!detail.replies[0].can_delete && detail.replies[1].can_delete);
+        assert_eq!(detail.replies[1].reply_to_name, "乙");
+
+        let convs = parse_dm_conversations(&json!({"Items": [{"Peer": {"Id": 5, "UserName": "对方"}, "LastMessage": {"Id": 99, "Content": "你好"}, "UnreadCount": 2, "CanSend": true}], "HasMore": false}));
+        assert_eq!((convs.items[0].peer_id, convs.items[0].unread_count), (5, 2));
+        let msgs = parse_dm_messages(&json!({"Peer": {"Id": 5, "UserName": "对方"}, "Items": [{"Id": 99, "SenderId": 5, "Content": "你好"}], "HasMore": false, "CanSend": true}), 5);
+        assert_eq!(msgs.items[0].content, "你好");
     }
 }

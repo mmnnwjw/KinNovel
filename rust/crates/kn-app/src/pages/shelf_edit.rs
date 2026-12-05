@@ -105,7 +105,7 @@ impl Page<KinNovel> for FolderNamePage {
             NameAction::Rename { .. } => "重命名文件夹",
         };
         let bar = widgets::header(&mut ink, frame, &theme, &m, title, &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let side = m.margin as i32;
         let mut y = bar.bottom() + m.margin as i32;
         let hint = match &self.action {
@@ -153,9 +153,9 @@ impl Page<KinNovel> for FolderNamePage {
 /// "移动到": 列出最外层和全部文件夹 (按层级缩进), 点一项就移过去。
 /// 当前所在的位置、以及移动文件夹时它自己和它的下级, 显示为灰色不可选。
 pub struct MovePickerPage {
-    what: ShelfRef,
+    targets: Vec<ShelfRef>,
     title: String,
-    from: Vec<String>,
+    from: Option<Vec<String>>,
     folders: Vec<FolderNode>,
     page: usize,
     saving: bool,
@@ -165,16 +165,23 @@ pub struct MovePickerPage {
 
 impl MovePickerPage {
     pub fn new(data: &api::ShelfData, what: ShelfRef, title: String) -> Self {
-        let from = data.parents_of(&what);
-        MovePickerPage { from, what, title, folders: data.folder_tree(), page: 0, saving: false, error: None, done: false }
+        let from = Some(data.parents_of(&what));
+        MovePickerPage { from, targets: vec![what], title, folders: data.folder_tree(), page: 0, saving: false, error: None, done: false }
+    }
+
+    pub fn new_many(data: &api::ShelfData, targets: Vec<ShelfRef>, title: String) -> Self {
+        let from = targets.first().map(|w| data.parents_of(w)).filter(|p| targets.iter().all(|w| &data.parents_of(w) == p));
+        MovePickerPage { from, targets, title, folders: data.folder_tree(), page: 0, saving: false, error: None, done: false }
     }
 
     /// (显示名, 目标路径, 缩进层数, 可选)
     fn targets(&self) -> Vec<(String, Vec<String>, usize, bool)> {
-        let mut out = vec![("书架最外层".to_string(), Vec::new(), 0, !self.from.is_empty())];
+        let at_root = self.from.as_ref().is_some_and(Vec::is_empty);
+        let mut out = vec![("书架最外层".to_string(), Vec::new(), 0, !at_root)];
         for f in &self.folders {
-            let inside_self = matches!(&self.what, ShelfRef::Folder(id) if f.path.contains(id));
-            out.push((f.title.clone(), f.path.clone(), f.path.len(), !inside_self && f.path != self.from));
+            let inside_self = self.targets.iter().any(|w| matches!(w, ShelfRef::Folder(id) if f.path.contains(id)));
+            let same_here = self.from.as_ref().is_some_and(|from| *from == f.path);
+            out.push((f.title.clone(), f.path.clone(), f.path.len(), !inside_self && !same_here));
         }
         out
     }
@@ -207,7 +214,7 @@ impl Page<KinNovel> for MovePickerPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "移动到", &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let side = m.margin as i32;
         let mut y = bar.bottom() + m.margin as i32 / 2;
         let label = match (&self.error, self.saving) {
@@ -230,7 +237,7 @@ impl Page<KinNovel> for MovePickerPage {
         for (row, (index, (title, path, depth, enabled))) in targets.iter().enumerate().skip(self.page * per_page).take(per_page).enumerate() {
             let r = Rect::new(0, y + row as i32 * row_h as i32, cx.width, row_h);
             let shifted = Rect::new(r.x + indent * *depth as i32, r.y, r.w - (indent * *depth as i32) as u32, r.h);
-            let meta = if *path == self.from { "当前位置" } else { "" };
+            let meta = if self.from.as_ref().is_some_and(|from| *path == *from) { "当前位置" } else { "" };
             // 不可选的行 (当前位置、文件夹自己和它的下级) 用灰字
             let row_theme = if *enabled { theme } else { kn_ui::Theme { foreground: theme.muted, ..theme } };
             widgets::list_row(&mut ink, frame, &row_theme, &m, shifted, title, "", meta);
@@ -259,8 +266,8 @@ impl Page<KinNovel> for MovePickerPage {
                         self.saving = true;
                         self.error = None;
                         let net = cx.app.net();
-                        let what = self.what.clone();
-                        cx.spawn(move || Saved(api::shelf_move(net.as_ref(), &what, &to)));
+                        let targets = self.targets.clone();
+                        cx.spawn(move || Saved(api::shelf_move_many(net.as_ref(), &targets, &to)));
                         cx.request_redraw(RefreshHint::Ui);
                     }
                     Transition::None

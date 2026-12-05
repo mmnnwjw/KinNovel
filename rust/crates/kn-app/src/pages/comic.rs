@@ -678,8 +678,8 @@ impl ComicReaderPage {
 
         let bar = widgets::header(&mut ink, frame, &theme, &m, &self.book_title(), "", true, true);
         frame.fill_rect(Rect::new(0, bar.bottom(), w, 2), theme.foreground);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
-        cx.hits.add(HIT_HOME, Rect::new(w as i32 - bar.h as i32, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
+        cx.hits.add(HIT_HOME, Rect::new(w as i32 - bar.h as i32, 0, bar.h, bar.h)).no_feedback();
         super::light::draw(&mut ink, frame, cx.hits, &theme, &m, &cx.app.light, w, bar.bottom() + 2);
 
         let pad = m.margin as i32 / 2;

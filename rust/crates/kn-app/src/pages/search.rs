@@ -238,7 +238,7 @@ impl Page<KinNovel> for SearchPage {
             let chain = cx.app.ui_fonts.clone();
             let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
             let bar = widgets::header(&mut ink, frame, &theme, &m, "搜索", &super::status_text(), true, false);
-            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+            cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
 
             if self.editing {
                 let y = self.draw_options(&mut ink, frame, cx.hits, &theme, &m, cx.width, bar.bottom() + gap);
@@ -262,7 +262,7 @@ impl Page<KinNovel> for SearchPage {
                     let clear_w = (ink.width("清除", m.small) as i32 + side).max(m.touch as i32);
                     let clear = Rect::new(cx.width as i32 - side - clear_w, area.y, clear_w as u32, label_h as u32 + gap as u32);
                     ink.text_centered(frame, clear, "清除", m.small, theme.foreground);
-                    cx.hits.add(HIT_HISTORY_CLEAR, clear);
+                    cx.hits.add(HIT_HISTORY_CLEAR, clear).no_feedback();
                     let chip_h = (m.touch as f32 * 0.8) as i32;
                     let (mut x, mut y) = (side, area.y + gap + label_h);
                     for (i, h) in history.iter().enumerate() {

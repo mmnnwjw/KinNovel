@@ -110,7 +110,7 @@ impl Page<KinNovel> for AnnouncementsPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "公告", &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let area = Rect::new(0, bar.bottom(), cx.width, cx.height - bar.h);
         match &self.status {
             Status::Loading => {
@@ -150,8 +150,23 @@ impl Page<KinNovel> for AnnouncementsPage {
 
     fn on_input(&mut self, cx: &mut Cx<KinNovel>, event: &InputEvent) -> Transition<KinNovel> {
         let InputEvent::Gesture(g) = event else { return Transition::None };
-        if g.kind != GestureKind::Tap {
-            return Transition::None;
+        match g.kind {
+            GestureKind::SwipeUp | GestureKind::SwipeLeft => {
+                if matches!(self.status, Status::Ready(())) && self.page < self.total_pages {
+                    self.load(cx, self.page + 1);
+                    cx.request_redraw(RefreshHint::Ui);
+                }
+                return Transition::None;
+            }
+            GestureKind::SwipeDown | GestureKind::SwipeRight => {
+                if matches!(self.status, Status::Ready(())) && self.page > 1 {
+                    self.load(cx, self.page - 1);
+                    cx.request_redraw(RefreshHint::Ui);
+                }
+                return Transition::None;
+            }
+            GestureKind::Tap => {}
+            _ => return Transition::None,
         }
         let Some(hit) = cx.hits.at(Point { x: g.start.0, y: g.start.1 }) else { return Transition::None };
         match hit {
@@ -259,7 +274,7 @@ impl Page<KinNovel> for AnnouncementDetailPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "公告详情", &super::status_text(), true, false);
-        cx.hits.add(DET_HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(DET_HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let area = Rect::new(0, bar.bottom(), cx.width, cx.height - bar.h);
 
         let detail = match &self.status {
@@ -373,18 +388,44 @@ pub(crate) fn wrap_all(text: &str, ink: &Ink, size: f32, max_width: f32) -> Vec<
     if text.is_empty() {
         return vec![String::new()];
     }
+    let style = ink.style(size);
+    let mut widths: kn_render::FxMap<char, f32> = kn_render::FxMap::default();
     let mut lines = Vec::new();
     for segment in text.split('\n') {
         let mut current = String::new();
+        let mut line_w = 0.0f32;
         for ch in segment.chars() {
-            let mut candidate = current.clone();
-            candidate.push(ch);
-            if ink.width(&candidate, size) > max_width && !current.is_empty() && !NO_LINE_START.contains(ch) {
+            let w = *widths.entry(ch).or_insert_with(|| {
+                let font = ink.fonts.pick_font(style.fonts, ch);
+                ink.fonts.advance(font, ch, size)
+            });
+            if line_w + w > max_width && !current.is_empty() && !NO_LINE_START.contains(ch) {
                 lines.push(std::mem::take(&mut current));
+                line_w = 0.0;
             }
             current.push(ch);
+            line_w += w;
         }
         lines.push(current);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_all_handles_newlines_wrapping_and_hanging_punctuation() {
+        crate::test_support::with_cx(|cx, _| {
+            let chain = cx.app.ui_fonts.clone();
+            let ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
+            assert_eq!(wrap_all("", &ink, 24.0, 200.0), vec![""]);
+            assert_eq!(wrap_all("甲\n乙", &ink, 24.0, 200.0), vec!["甲", "乙"]);
+            let two_w = ink.width("测试", 24.0);
+            let lines = wrap_all("测试，下一行", &ink, 24.0, two_w + 1.0);
+            assert!(lines[0].ends_with('，'), "{lines:?}");
+            assert_eq!(lines.concat(), "测试，下一行");
+        });
+    }
 }

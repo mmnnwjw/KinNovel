@@ -67,7 +67,7 @@ const GROUPS: &[(&str, &[Setting])] = &[
         "显示",
         &[
             toggle("night_mode", "夜间模式", "", false),
-            Setting { key: "ui_refresh_mode", label: "UI 刷新模式", note: "默认流畅，经典为 1.6.4", kind: Kind::Choice(UI_REFRESH), default: 0.0 },
+            Setting { key: "ui_refresh_mode", label: "UI 刷新模式", note: "流畅少闪刷，经典兼容旧版", kind: Kind::Choice(UI_REFRESH), default: 0.0 },
             toggle("page_turn_animation", "翻页动画", "PW5 及更新机型", true),
             step(super::SWIPE_STEPS, "翻页动画阶数", "越多越细腻, 动画越长", 6.0, 60.0, 6.0, 0, 12.0),
             Setting { key: super::LANDSCAPE_SIDE, label: "横屏握持", note: "设备往哪边转", kind: Kind::Choice(LANDSCAPE_SIDE), default: 0.0 },
@@ -189,7 +189,7 @@ impl Page<KinNovel> for SettingsPage {
         let chain = cx.app.ui_fonts.clone();
         let mut ink = Ink { fonts: &*cx.fonts, glyphs: &mut *cx.glyphs, chain: &chain };
         let bar = widgets::header(&mut ink, frame, &theme, &m, "设置", &super::status_text(), true, false);
-        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h));
+        cx.hits.add(HIT_BACK, Rect::new(0, 0, bar.h, bar.h)).no_feedback();
         let side = m.margin as i32;
         let mut y = bar.bottom() + side / 3;
         let names: Vec<&str> = GROUPS.iter().map(|(name, _)| *name).collect();
@@ -202,11 +202,18 @@ impl Page<KinNovel> for SettingsPage {
         for (i, s) in GROUPS[self.group].1.iter().enumerate() {
             let s = &for_screen(s, cx.app);
             let r = Rect::new(0, y, cx.width, row_h as u32);
+            let ctrl_x = match s.kind {
+                Kind::Step { .. } => cx.width as i32 - side - btn * 2 - (m.body * 2.6) as i32,
+                _ => cx.width as i32 - side - btn * 2,
+            };
             let label_y = r.y + (row_h - (m.body * 1.25) as i32) / 2;
             let label_w = ink.width(s.label, m.body).ceil() as i32;
             ink.text(frame, side, label_y, s.label, m.body, theme.foreground);
-            if !s.note.is_empty() {
-                ink.text(frame, side + label_w + side / 3, r.y + (row_h - (m.tiny * 1.25) as i32) / 2, s.note, m.tiny, theme.muted);
+            let note_x = side + label_w + side / 3;
+            let note_max = ctrl_x - note_x - side / 3;
+            if !s.note.is_empty() && note_max >= m.tiny as i32 {
+                let note = ink.fit(s.note, m.tiny, note_max as f32);
+                ink.text(frame, note_x, r.y + (row_h - (m.tiny * 1.25) as i32) / 2, &note, m.tiny, theme.muted);
             }
             let v = number(&cx.app.config, s);
             let id = |k: u32| HitId(SET_BASE + i as u32 * 4 + k);
@@ -257,8 +264,23 @@ impl Page<KinNovel> for SettingsPage {
 
     fn on_input(&mut self, cx: &mut Cx<KinNovel>, event: &InputEvent) -> Transition<KinNovel> {
         let InputEvent::Gesture(g) = event else { return Transition::None };
-        if g.kind != GestureKind::Tap {
-            return Transition::None;
+        match g.kind {
+            GestureKind::SwipeLeft => {
+                if self.group + 1 < GROUPS.len() {
+                    self.group += 1;
+                    cx.request_ui_redraw(RefreshHint::Flash);
+                }
+                return Transition::None;
+            }
+            GestureKind::SwipeRight => {
+                if self.group > 0 {
+                    self.group -= 1;
+                    cx.request_ui_redraw(RefreshHint::Flash);
+                }
+                return Transition::None;
+            }
+            GestureKind::Tap => {}
+            _ => return Transition::None,
         }
         let Some(hit) = cx.hits.at(Point { x: g.start.0, y: g.start.1 }) else { return Transition::None };
         match hit {
