@@ -240,12 +240,22 @@ struct ImageFrame {
 }
 
 impl ImageFrame {
-    fn needs_clean(&self, shown: Option<&Self>) -> bool {
+    fn needs_clean(&self, shown: Option<&Self>, flash_on_enter: bool) -> bool {
         let changed = shown != Some(self);
         let previous = shown.map_or(0.0, |s| s.coverage);
-        changed && (self.coverage >= 0.075 || (self.coverage - previous).abs() >= 0.075)
+        if !changed {
+            return false;
+        }
+        if flash_on_enter {
+            self.coverage >= 0.075 || (self.coverage - previous).abs() >= 0.075
+        } else {
+            // 默认关闭“载入含插图页时全刷”: 仅在离开插图页回到纯文字页时清一次残影
+            self.coverage < 0.075 && previous >= 0.075
+        }
     }
 }
+
+const IMAGE_PAGE_FLASH_KEY: &str = "image_page_flash";
 
 /// 按横向条带求矩形并集面积, 不把重叠图片计算两次。
 fn image_area(rects: &[Rect]) -> u64 {
@@ -293,6 +303,7 @@ pub struct ReaderPage {
     image_versions: HashMap<String, u64>,
     drawn_images: Option<ImageFrame>,
     shown_images: Option<ImageFrame>,
+    image_page_flash: bool,
     chrome_rects: Vec<Rect>,
     footnote_rect: Option<Rect>,
     /// 当前页已显示插图的实际绘制区域 (屏幕坐标) 与 (URL, 请求高度), 点击预览用
@@ -344,6 +355,7 @@ impl ReaderPage {
             image_versions: HashMap::new(),
             drawn_images: None,
             shown_images: None,
+            image_page_flash: false,
             chrome_rects: Vec::new(),
             footnote_rect: None,
             image_hits: Vec::new(),
@@ -1401,6 +1413,7 @@ impl Page<KinNovel> for ReaderPage {
 
     fn render(&mut self, cx: &mut Cx<KinNovel>, frame: &mut Bitmap) {
         self.drawn_images = None;
+        self.image_page_flash = cx.app.config.bool(IMAGE_PAGE_FLASH_KEY, false);
         'body: {
             let theme = cx.theme;
             let m = cx.app.metrics;
@@ -1463,7 +1476,10 @@ impl Page<KinNovel> for ReaderPage {
     }
 
     fn refresh_hint(&self) -> Option<RefreshHint> {
-        self.drawn_images.as_ref().filter(|f| f.needs_clean(self.shown_images.as_ref())).map(|_| RefreshHint::Flash)
+        self.drawn_images
+            .as_ref()
+            .filter(|f| f.needs_clean(self.shown_images.as_ref(), self.image_page_flash))
+            .map(|_| RefreshHint::Flash)
     }
 
     fn presented(&mut self) {
@@ -1709,9 +1725,23 @@ mod tests {
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
         assert_eq!(page.refresh_hint(), None); // 占位符不算图片
         page.presented();
+        // 默认关闭 "载入含插图页时全刷": 含插图页本身不触发全刷, 离开插图页回到文字页时仍清理残影
         page.images.insert("image".into(), ImageSlot::Ready(Bitmap::new(300, 400, 100)));
         page.image_versions.insert("image".into(), 1);
         page.cache.clear();
+        kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
+        assert_eq!(page.refresh_hint(), None);
+        page.presented();
+        page.page = 1;
+        kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
+        assert_eq!(page.refresh_hint(), Some(RefreshHint::Flash));
+        page.presented();
+        kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
+        assert_eq!(page.refresh_hint(), None);
+
+        // 开启 "载入含插图页时全刷": 含插图页与离开插图页均触发全刷, 且提交前不消耗清理
+        app.config.set(IMAGE_PAGE_FLASH_KEY, serde_json::Value::from(true));
+        page.page = 0;
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
         assert_eq!(page.refresh_hint(), Some(RefreshHint::Flash));
         // 只渲染、没有成功提交, 不能消耗本次清理。

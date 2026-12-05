@@ -72,6 +72,7 @@ const GROUPS: &[(&str, &[Setting])] = &[
             step(super::SWIPE_STEPS, "翻页动画阶数", "越多越细腻, 动画越长", 6.0, 60.0, 6.0, 0, 12.0),
             Setting { key: super::LANDSCAPE_SIDE, label: "横屏握持", note: "设备往哪边转", kind: Kind::Choice(LANDSCAPE_SIDE), default: 0.0 },
             toggle("page_flash", "翻页全屏刷新", "重启后生效", false),
+            toggle("image_page_flash", "载入含插图页时全刷", "", false),
             step("full_refresh_every", "残影清理间隔 (屏)", "重启后生效", 2.0, 12.0, 1.0, 0, 6.0),
             toggle("sleep_cover", "休眠显示封面", "重启后生效", false),
             toggle(super::tips::CONFIG_ENABLED, "操作提示", "第一次进入页面时弹出", true),
