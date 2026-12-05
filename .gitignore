@@ -1,5 +1,4 @@
 __pycache__/
-# Rust 设备二进制 (由 rust/build.sh kindle 生成, 只进发布包)
 /bin/kinnovel
 *.pgm
 *.py[cod]
@@ -22,9 +21,5 @@ send*.bat
 *.pem
 id_rsa*
 .kinovel-secrets/
-
-# 本地 Claude Code 说明, 不入库
 CLAUDE.md
-
-# 用户反馈截图 (本地)
 /feedback/
