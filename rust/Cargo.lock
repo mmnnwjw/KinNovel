@@ -380,7 +380,7 @@ checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "kn-app"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "crc32fast",
  "ed25519-dalek",
@@ -389,6 +389,7 @@ dependencies = [
  "kn-render",
  "kn-text",
  "kn-ui",
+ "log",
  "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
@@ -397,17 +398,19 @@ dependencies = [
 
 [[package]]
 name = "kn-ime"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "brotli-decompressor",
+ "log",
 ]
 
 [[package]]
 name = "kn-net"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "base64",
  "flate2",
+ "log",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -419,16 +422,17 @@ dependencies = [
 
 [[package]]
 name = "kn-platform"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "cc",
  "kn-render",
  "libc",
+ "log",
 ]
 
 [[package]]
 name = "kn-render"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "cc",
  "image-webp",
@@ -441,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "kn-text"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "html5ever",
  "kn-render",
@@ -452,12 +456,13 @@ dependencies = [
 
 [[package]]
 name = "kn-ui"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "kn-ime",
  "kn-platform",
  "kn-render",
  "libc",
+ "log",
 ]
 
 [[package]]
