@@ -96,7 +96,7 @@ pub fn cached_chapter(paths: &Paths, net: Option<&Client>, book_id: i64, sort_nu
         }
         return CachedChapter::Hit(chapter);
     }
-    eprintln!("[net] 章节缓存 {book_id}#{sort_num} 损坏, 删除后重新下载");
+    log::warn!("[net] 章节缓存 {book_id}#{sort_num} 损坏, 删除后重新下载");
     let _ = std::fs::remove_file(&file);
     CachedChapter::Miss { corrupt: true }
 }
@@ -151,7 +151,7 @@ fn spawn_refresh(paths: &Paths, net: &Client, book_id: i64, sort_num: i64, conve
     std::thread::spawn(move || {
         let _guard = guard;
         if let Err(e) = download_chapter_value(&paths, &net, book_id, sort_num, &convert, BACKGROUND_PRIORITY) {
-            eprintln!("[net] 章节后台刷新 {book_id}#{sort_num} 失败: {e}");
+            log::warn!("[net] 章节后台刷新 {book_id}#{sort_num} 失败: {e}");
         }
     });
 }
@@ -171,7 +171,7 @@ fn download_chapter_value(paths: &Paths, net: &Client, book_id: i64, sort_num: i
     let value = net.get_novel_content(book_id, sort_num, convert_opt, priority).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
     if let Err(e) = store::cache_write(&paths.chapter_file(book_id, sort_num, convert), &bytes) {
-        eprintln!("[net] 章节缓存写入失败: {e}");
+        log::warn!("[net] 章节缓存写入失败: {e}");
     }
     Ok(value)
 }
@@ -194,7 +194,7 @@ pub fn ensure_font(paths: &Paths, net: Option<&Client>, api_server: &str, font_u
         }
         Ok(_) => None,
         Err(e) => {
-            eprintln!("[net] 字体下载失败: {e}");
+            log::warn!("[net] 字体下载失败: {e}");
             None
         }
     }
@@ -245,7 +245,7 @@ impl CachedImage {
         let result = kn_render::decode_gray_with_budget(&self.bytes, target, budget);
         if let (Err(e), Some(file)) = (&result, &self.file) {
             if is_corrupt_image(&self.bytes, e) {
-                eprintln!("[net] 图片缓存 {} 无法解码 ({e}), 删除", file.display());
+                log::warn!("[net] 图片缓存 {} 无法解码 ({e}), 删除", file.display());
                 let _ = std::fs::remove_file(file);
             }
         }
@@ -340,7 +340,7 @@ pub fn image_source(paths: &Paths, net: Option<&Client>, url: &str, height: u32)
         Err(e) => return any_cached_size(paths, url).map(Some).ok_or_else(|| e.to_string()),
     };
     if let Err(e) = store::cache_write(&file, &bytes) {
-        eprintln!("[net] 图片缓存写入失败: {e}");
+        log::warn!("[net] 图片缓存写入失败: {e}");
     }
     Ok(Some(CachedImage::new(bytes, Some(file))))
 }
@@ -373,7 +373,7 @@ pub fn original_image_bytes(paths: &Paths, net: Option<&Client>, url: &str) -> R
     let original = strip_height(url);
     let bytes = net.download(&original, IMAGE_LIMIT).map_err(|e| e.to_string())?;
     if let Err(e) = store::cache_write(&file, &bytes) {
-        eprintln!("[net] 原图缓存写入失败: {e}");
+        log::warn!("[net] 原图缓存写入失败: {e}");
     }
     Ok(Some(CachedImage::new(bytes, Some(file))))
 }

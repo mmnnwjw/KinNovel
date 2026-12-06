@@ -76,7 +76,7 @@ impl ComicBook {
             self.chapters.iter().map(|c| json!({"id": c.id, "sort_num": c.sort_num, "title": c.title, "page_count": c.page_count})).collect();
         let v = json!({"id": self.id, "title": self.title, "chapters": chapters});
         if let Err(e) = store::cache_write(&paths.comic_book_file(self.id), v.to_string().as_bytes()) {
-            eprintln!("[comic] 书目缓存写入失败: {e}");
+            log::warn!("[comic] 书目缓存写入失败: {e}");
         }
     }
 
@@ -100,7 +100,7 @@ pub fn load_book(paths: &Paths, net: Option<&Client>, book_id: i64) -> Option<Co
             Some(book)
         }
         Err(e) => {
-            eprintln!("[comic] 书目 {book_id}: {e}");
+            log::warn!("[comic] 书目 {book_id}: {e}");
             None
         }
     }
@@ -188,7 +188,7 @@ impl Manifest {
             "title": self.title, "sort_num": self.sort_num, "images": self.images,
         });
         if let Err(e) = store::cache_write(&paths.comic_chapter_file(self.chapter_id), v.to_string().as_bytes()) {
-            eprintln!("[comic] 清单缓存写入失败: {e}");
+            log::warn!("[comic] 清单缓存写入失败: {e}");
         }
     }
 }
@@ -279,7 +279,7 @@ pub fn page_bytes(paths: &Paths, net: Option<&Client>, url: &str, height: u32) -
     }
     let bytes = net.download(&crate::net::scaled_image_url(url, height), IMAGE_LIMIT).map_err(|e| e.to_string())?;
     if let Err(e) = store::cache_write(&file, &bytes) {
-        eprintln!("[comic] 图片缓存写入失败: {e}");
+        log::warn!("[comic] 图片缓存写入失败: {e}");
     }
     Ok(Some(CachedImage::new(bytes, Some(file))))
 }

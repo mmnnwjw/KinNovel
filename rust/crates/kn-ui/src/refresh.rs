@@ -6,8 +6,8 @@
 //!   按下反馈: 细长指示条 (如底栏标签指示条) 反相 + A2; 整行列表项画左侧细竖条 + A2;
 //!   按钮/卡片/键帽只画细边框 + DU (避免小块实心黑反相造成残影)。
 //! - 经典 UI: 沿用 v1.6.4 的 GC16、面积预算和深色块定点清理。
-//! - 阅读 Turn: 整屏 REAGL / GL16, 保留按面积累计的阅读预算和每页闪刷设置。
-//!   UI / 按下反馈不增加阅读预算; 无动画 REAGL 翻页按 0.25 屏计。
+//! - 阅读 Turn: 整屏 REAGL / GL16, 按 1 屏/次累计阅读预算, 达到 `full_refresh_every` 屏时闪刷清理
+//!   (`<= 0` 关闭周期清理; 可设每页闪刷)。UI / 按下反馈不增加阅读预算。
 //! - Flash: 显式整屏清理; Clean / plan_with_clean: 显式局部清理, 不被 Turn 覆盖。
 //! - 每次成功提交后更新副本和预算; 驱动 FULL 配对不等于清理闪刷。
 
@@ -80,8 +80,6 @@ const REGION_GAP: u32 = 32;
 const MAX_REGIONS: usize = 4;
 /// 达到这个比例直接按整屏处理。
 const FULL_RATIO: f32 = 0.95;
-/// REAGL 翻页自带残影抑制, 计入预算时打折。
-const REAGL_TURN_WEIGHT: f32 = 0.25;
 /// 按下反馈小于整屏这个比例时用 A2, 其余用 DU。
 const FEEDBACK_SMALL_RATIO: f32 = 0.02;
 /// 流畅 REAGL 界面切换拆成多条带时, 若包围盒占屏与填充度达标则合并为一次更新。
@@ -126,6 +124,11 @@ impl RefreshScheduler {
         }
     }
 
+    pub fn set_reading_refresh(&mut self, full_refresh_every: f32, flash_every_turn: bool) {
+        self.policy.full_refresh_every = full_refresh_every;
+        self.policy.flash_every_turn = flash_every_turn;
+    }
+
     pub fn set_background(&mut self, background: u8) {
         self.light_background = background >= 128;
     }
@@ -156,8 +159,8 @@ impl RefreshScheduler {
         self.screen.bounds()
     }
 
-    fn threshold(&self) -> f32 {
-        if self.policy.full_refresh_every > 0.0 { self.policy.full_refresh_every } else { 6.0 }
+    fn threshold(&self) -> Option<f32> {
+        (self.policy.full_refresh_every > 0.0).then_some(self.policy.full_refresh_every)
     }
 
     fn waveform(&self, hint: RefreshHint) -> Waveform {
@@ -258,7 +261,11 @@ impl RefreshScheduler {
         let full = self.full();
         if hint != RefreshHint::Feedback {
             let turn_flash = hint == RefreshHint::Turn && self.policy.flash_every_turn;
-            let budget_full = if hint == RefreshHint::Turn { self.budget >= self.threshold() } else { self.classic_budget_full() };
+            let budget_full = if hint == RefreshHint::Turn {
+                self.threshold().is_some_and(|limit| self.budget + 1.0 >= limit)
+            } else {
+                self.classic_budget_full()
+            };
             if turn_flash || hint == RefreshHint::Clean || budget_full {
                 return self.flash_request();
             }
@@ -268,7 +275,8 @@ impl RefreshScheduler {
     }
 
     fn classic_budget_full(&self) -> bool {
-        self.policy.ui_mode == UiRefreshMode::Classic && self.ui_budget >= classic::threshold(self.threshold(), self.light_background)
+        self.policy.ui_mode == UiRefreshMode::Classic
+            && self.threshold().is_some_and(|t| self.ui_budget >= classic::threshold(t, self.light_background))
     }
 
     /// 按下反馈: 键盘按键这类小块用 A2 (最快), 较大的 (列表行、含灰阶封面) 用 DU ——
@@ -359,7 +367,7 @@ impl RefreshScheduler {
     /// 提交后的阅读预算记账, 普通 UI 与反馈不消耗阅读预算。
     fn account(&mut self, req: &RefreshRequest, hint: RefreshHint) {
         let full = self.full();
-        let mut weight = req.rect.area() as f32 / full.area().max(1) as f32;
+        let weight = req.rect.area() as f32 / full.area().max(1) as f32;
         if self.policy.ui_mode == UiRefreshMode::Classic {
             if hint == RefreshHint::Feedback {
                 self.feedback = Some(self.feedback.map_or(req.rect, |r| r.union(&req.rect)));
@@ -369,8 +377,7 @@ impl RefreshScheduler {
             if req.flash {
                 self.ui_budget = if req.rect == full { 0.0 } else { (self.ui_budget - weight).max(0.0) };
             } else {
-                let ui_weight = if hint == RefreshHint::Turn && req.waveform == Waveform::Reagl { weight * REAGL_TURN_WEIGHT } else { weight };
-                self.ui_budget += ui_weight;
+                self.ui_budget += weight;
             }
         }
         if req.flash {
@@ -380,9 +387,6 @@ impl RefreshScheduler {
         }
         if hint != RefreshHint::Turn {
             return;
-        }
-        if req.waveform == Waveform::Reagl && req.swipe.is_none() {
-            weight *= REAGL_TURN_WEIGHT;
         }
         self.budget += weight;
     }
@@ -553,8 +557,20 @@ mod tests {
                 assert_eq!(s.ghost_budget(), 0.0);
             }
         }
-        // 1.0 + 1.0 达到阈值 → 第 3 帧闪; 第 6 帧再闪
-        assert_eq!(flashes, 2);
+        // 每 2 屏清一次 → 第 2、4、6 次翻页闪刷
+        assert_eq!(flashes, 3);
+    }
+
+    #[test]
+    fn zero_full_refresh_every_disables_periodic_flash() {
+        let mut s = sched(RefreshPolicy { full_refresh_every: 0.0, ..reagl() });
+        for i in 0..15u8 {
+            let f = Bitmap::new(W, H, i.wrapping_mul(17));
+            assert!(!present(&mut s, &f, RefreshHint::Turn).unwrap().flash);
+        }
+        // 运行中改回 6 屏并保持累计预算, 下一次翻页立即触发清理
+        s.set_reading_refresh(6.0, false);
+        assert!(present(&mut s, &Bitmap::new(W, H, 123), RefreshHint::Turn).unwrap().flash);
     }
 
     #[test]
@@ -569,12 +585,12 @@ mod tests {
     }
 
     #[test]
-    fn reagl_turns_count_quarter() {
+    fn reagl_turns_count_full_screen() {
         let mut s = sched(reagl());
         present(&mut s, &Bitmap::new(W, H, 255), RefreshHint::Flash);
         let req = present(&mut s, &Bitmap::new(W, H, 0), RefreshHint::Turn).unwrap();
         assert_eq!(req.waveform, Waveform::Reagl);
-        assert!((s.ghost_budget() - 0.25).abs() < 1e-6);
+        assert!((s.ghost_budget() - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -645,7 +661,7 @@ mod tests {
         assert_eq!(s.ghost_budget(), 0.0);
         let f = Bitmap::new(W, H, 128);
         assert_eq!(present(&mut s, &f, RefreshHint::Turn).unwrap().waveform, Waveform::Reagl);
-        assert_eq!(s.ghost_budget(), 0.25);
+        assert_eq!(s.ghost_budget(), 1.0);
         s.budget = 6.0;
         assert!(!present(&mut s, &Bitmap::new(W, H, 40), RefreshHint::Ui).unwrap().flash);
         assert_eq!(s.ghost_budget(), 6.0);

@@ -240,22 +240,19 @@ struct ImageFrame {
 }
 
 impl ImageFrame {
-    fn needs_clean(&self, shown: Option<&Self>, flash_on_enter: bool) -> bool {
+    fn needs_clean(&self, shown: Option<&Self>) -> bool {
         let changed = shown != Some(self);
         let previous = shown.map_or(0.0, |s| s.coverage);
-        if !changed {
-            return false;
-        }
-        if flash_on_enter {
-            self.coverage >= 0.075 || (self.coverage - previous).abs() >= 0.075
-        } else {
-            // 默认关闭“载入含插图页时全刷”: 仅在离开插图页回到纯文字页时清一次残影
-            self.coverage < 0.075 && previous >= 0.075
-        }
+        changed && (self.coverage >= 0.075 || (self.coverage - previous).abs() >= 0.075)
     }
 }
 
 const IMAGE_PAGE_FLASH_KEY: &str = "image_page_flash";
+const CHAPTER_START_FLASH_KEY: &str = "chapter_start_flash";
+
+fn chapter_start_flash(cx: &Cx<KinNovel>) -> bool {
+    cx.app.config.bool(CHAPTER_START_FLASH_KEY, true)
+}
 
 /// 按横向条带求矩形并集面积, 不把重叠图片计算两次。
 fn image_area(rects: &[Rect]) -> u64 {
@@ -483,7 +480,7 @@ impl ReaderPage {
                 self.saved = Some(p);
                 self.last_write = Some(Instant::now());
             }
-            Err(e) => eprintln!("[reader] 进度保存失败: {e}"),
+            Err(e) => log::warn!("[reader] 进度保存失败: {e}"),
         }
         self.save_last_read(cx);
     }
@@ -504,7 +501,7 @@ impl ReaderPage {
             cover: crate::sleep::known_cover(self.book_id).unwrap_or_default(),
         };
         if let Err(e) = store::save_last_read(&cx.app.paths, &last) {
-            eprintln!("[reader] 最近阅读保存失败: {e}");
+            log::warn!("[reader] 最近阅读保存失败: {e}");
         }
     }
 
@@ -550,7 +547,7 @@ impl ReaderPage {
                 chapter_font = cx.app.chapter_font.as_ref().filter(|(p, _)| *p == path).map(|(_, id)| *id);
             }
             (Some(_), Some(Err(e))) => {
-                eprintln!("[reader] 章节字体: {e}");
+                log::warn!("[reader] 章节字体: {e}");
                 self.note = "章节字体未缓存, 正文可能显示为乱码".to_string();
             }
             (None, _) => {}
@@ -597,7 +594,7 @@ impl ReaderPage {
         };
         self.page = target.min(self.pages.len().saturating_sub(1));
         self.status = Status::Ready;
-        eprintln!(
+        log::info!(
             "[reader] {}#{} load {} ms (bg), layout {} ms, {} pages{}",
             self.book_id,
             self.sort_num,
@@ -610,8 +607,11 @@ impl ReaderPage {
         self.prefetch_neighbors(cx);
         self.tracker.start();
         crate::sleep::on_book_opened(&cx.app.paths, cx.app.net(), self.book_id, cx.width.max(cx.height));
-        // 进入阅读器/换章: 正文第一屏闪刷, 清掉上一页面与 "正在打开章节" 的残影
-        cx.request_redraw(RefreshHint::Flash);
+        if self.page == 0 && chapter_start_flash(cx) {
+            cx.request_redraw(RefreshHint::Flash);
+        } else {
+            cx.request_redraw(RefreshHint::Turn);
+        }
     }
 
     /// 设置了 "预加载前后章节" 时, 后台把前后两章 (及其字体) 下载进缓存 (Python `_prefetch_neighbors`)。
@@ -634,7 +634,7 @@ impl ReaderPage {
                         crate::net::ensure_font(&paths, Some(&net), &api, &font);
                     }
                 }
-                Err(e) => eprintln!("[reader] 预加载 {book_id}#{target} 失败: {e}"),
+                Err(e) => log::warn!("[reader] 预加载 {book_id}#{target} 失败: {e}"),
             });
         }
     }
@@ -845,7 +845,7 @@ impl ReaderPage {
             Ok(Some(img)) => ImageSlot::Ready(img),
             Ok(None) => ImageSlot::Missing,
             Err(e) => {
-                eprintln!("[reader] 插图 {}: {e}", loaded.url);
+                log::warn!("[reader] 插图 {}: {e}", loaded.url);
                 ImageSlot::Failed(Instant::now())
             }
         };
@@ -888,7 +888,11 @@ impl ReaderPage {
         // MTK 原生翻页动画 (Python `page_turn_animation`, 默认开): 向后翻内容左移, 向前翻右移
         super::apply_swipe_steps(cx.app);
         let swipe = cx.app.config.bool("page_turn_animation", true).then_some(if delta > 0 { SwipeDir::Left } else { SwipeDir::Right });
-        cx.request_turn(swipe);
+        if self.page == 0 && chapter_start_flash(cx) {
+            cx.request_flash_turn(swipe);
+        } else {
+            cx.request_turn(swipe);
+        }
         Transition::None
     }
 
@@ -972,11 +976,15 @@ impl ReaderPage {
         if let Some(at) = jump.and_then(|j| j.at) {
             // 本章内的书签 (排到它的页码确定为止)
             self.paginate_until_settled(cx, &[&at.path]);
+            let prev = self.page;
             let page = page_for_path(&self.pages, &at.path, Some(at.offset as i64), self.page);
             self.page = page.min(self.pages.len().saturating_sub(1));
             self.note.clear();
             self.chrome = false;
             self.save_progress(cx, true);
+            if self.page != prev && self.page == 0 && chapter_start_flash(cx) {
+                cx.request_redraw(RefreshHint::Flash);
+            }
         }
     }
 
@@ -1082,7 +1090,7 @@ impl ReaderPage {
             return;
         }
         if let Err(e) = userdata::save_bookmarks(&cx.app.paths, self.book_id, &self.bookmarks) {
-            eprintln!("[reader] 书签保存失败: {e}");
+            log::warn!("[reader] 书签保存失败: {e}");
             self.note = "书签保存失败".into();
         }
         cx.request_redraw(RefreshHint::Ui);
@@ -1100,12 +1108,17 @@ impl ReaderPage {
         }
         let frac = ((x - self.track.x) as f32 / self.track.w as f32).clamp(0.0, 1.0);
         let target = ((frac * n as f32) as usize).min(n - 1);
+        let prev = self.page;
         if target != self.page {
             self.page = target;
             self.note.clear();
             self.save_progress(cx, false);
         }
-        cx.request_redraw(RefreshHint::Ui);
+        if self.page != prev && self.page == 0 && chapter_start_flash(cx) {
+            cx.request_redraw(RefreshHint::Flash);
+        } else {
+            cx.request_redraw(RefreshHint::Ui);
+        }
     }
 
     /// 后台读取章节、字体与本地进度 (结果回到 on_message)。先走本地队列读缓存, 不会被卡住的网络请求挡住;
@@ -1447,7 +1460,7 @@ impl Page<KinNovel> for ReaderPage {
                 self.images.clear();
                 self.relayout_keep_position(cx);
                 self.save_progress(cx, true);
-                eprintln!("[reader] 换方向重排 {} ms, {} 页", started.elapsed().as_millis(), self.pages.len());
+                log::info!("[reader] 换方向重排 {} ms, {} 页", started.elapsed().as_millis(), self.pages.len());
             }
             self.settle_bookmarks(cx);
             self.request_images(cx, self.page);
@@ -1476,10 +1489,10 @@ impl Page<KinNovel> for ReaderPage {
     }
 
     fn refresh_hint(&self) -> Option<RefreshHint> {
-        self.drawn_images
-            .as_ref()
-            .filter(|f| f.needs_clean(self.shown_images.as_ref(), self.image_page_flash))
-            .map(|_| RefreshHint::Flash)
+        if !self.image_page_flash {
+            return None;
+        }
+        self.drawn_images.as_ref().filter(|f| f.needs_clean(self.shown_images.as_ref())).map(|_| RefreshHint::Flash)
     }
 
     fn presented(&mut self) {
@@ -1725,7 +1738,7 @@ mod tests {
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
         assert_eq!(page.refresh_hint(), None); // 占位符不算图片
         page.presented();
-        // 默认关闭 "载入含插图页时全刷": 含插图页本身不触发全刷, 离开插图页回到文字页时仍清理残影
+        // 默认关闭 "插图页自动全刷": 进入和退出含插图页均不触发全刷
         page.images.insert("image".into(), ImageSlot::Ready(Bitmap::new(300, 400, 100)));
         page.image_versions.insert("image".into(), 1);
         page.cache.clear();
@@ -1734,12 +1747,12 @@ mod tests {
         page.presented();
         page.page = 1;
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
-        assert_eq!(page.refresh_hint(), Some(RefreshHint::Flash));
+        assert_eq!(page.refresh_hint(), None);
         page.presented();
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);
         assert_eq!(page.refresh_hint(), None);
 
-        // 开启 "载入含插图页时全刷": 含插图页与离开插图页均触发全刷, 且提交前不消耗清理
+        // 开启 "插图页自动全刷": 进入和退出含插图页均触发全刷, 且提交前不消耗清理
         app.config.set(IMAGE_PAGE_FLASH_KEY, serde_json::Value::from(true));
         page.page = 0;
         kn_ui::render_once(&mut app, &mut fonts, &mut glyphs, &mut hits, &mut page, &mut frame);

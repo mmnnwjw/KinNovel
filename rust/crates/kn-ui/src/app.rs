@@ -87,6 +87,12 @@ pub trait App: Sized + 'static {
     fn ui_refresh_mode(&self) -> UiRefreshMode {
         UiRefreshMode::Smooth
     }
+    fn full_refresh_every(&self) -> f32 {
+        6.0
+    }
+    fn flash_every_turn(&self) -> bool {
+        false
+    }
     /// 应用锁屏尚未验证时禁用全局角落操作。
     fn shortcuts_enabled(&self) -> bool {
         true
@@ -850,7 +856,7 @@ fn hold_startup<A: App>(rt: &mut Runtime<A>, stack: &mut Stack<A>, waker: &Waker
             stack.deliver(rt, delivery);
         }
     }
-    eprintln!("[startup] 启动画面上等首页 {} ms (ready={})", started.elapsed().as_millis(), stack.top().page.ready());
+    log::info!("[startup] 启动画面上等首页 {} ms (ready={})", started.elapsed().as_millis(), stack.top().page.ready());
 }
 
 fn wait_waker(waker: &Waker, timeout_ms: u64) -> bool {
@@ -1055,8 +1061,6 @@ pub fn run<A: App>(
     // 让 powerd 的流程走完; 若 POWER_KEY_GRACE 内没进入屏保, 再暂停框架并重画。
     let mut power_key_at: Option<std::time::Instant> = None;
     let mut wants_idle = true;
-    // KN_DEBUG=1: 每帧打印渲染/差分/提交耗时 (设备上测翻页延迟)
-    let debug = std::env::var_os("KN_DEBUG").is_some();
     let _ = input.grab();
 
     loop {
@@ -1128,7 +1132,7 @@ pub fn run<A: App>(
                             let _ = display.present(&frame, &req);
                         }
                         scheduler.invalidate();
-                        eprintln!("[sleep] 屏保 {} ms", started.elapsed().as_millis());
+                        log::info!("[sleep] 屏保 {} ms", started.elapsed().as_millis());
                     }
                     // 系统界面 (屏保 / 唤醒后的锁屏) 不该被反色; 唤醒回来再开
                     display.set_night(false);
@@ -1186,9 +1190,7 @@ pub fn run<A: App>(
                 events.clear();
             }
             for event in events.drain(..) {
-                if debug {
-                    eprintln!("[input] {:?}", event);
-                }
+                log::debug!("[input] {:?}", event);
                 // 有人在用: 重置系统的屏幕超时 (见 PowerMonitor::user_activity)
                 power.user_activity();
                 if let InputEvent::Key { code: KeyCode::Power, pressed: true } = event {
@@ -1277,6 +1279,7 @@ pub fn run<A: App>(
             if !sleeping {
                 let theme = rt.app.theme();
                 scheduler.set_ui_mode(rt.app.ui_refresh_mode());
+                scheduler.set_reading_refresh(rt.app.full_refresh_every(), rt.app.flash_every_turn());
                 scheduler.set_background(theme.background);
                 if theme != last_theme {
                     last_theme = theme;
@@ -1366,8 +1369,8 @@ pub fn run<A: App>(
                 if submitted {
                     top.page.presented();
                 }
-                if debug {
-                    eprintln!(
+                if log::log_enabled!(log::Level::Debug) {
+                    log::debug!(
                         "[frame] {:?} render {:.1} ms, plan {:.1} ms, present {:.1} ms, {:?}",
                         hint,
                         rendered.as_secs_f32() * 1e3,

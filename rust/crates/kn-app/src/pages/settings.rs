@@ -71,9 +71,10 @@ const GROUPS: &[(&str, &[Setting])] = &[
             toggle("page_turn_animation", "翻页动画", "PW5 及更新机型", true),
             step(super::SWIPE_STEPS, "翻页动画阶数", "越多越细腻, 动画越长", 6.0, 60.0, 6.0, 0, 12.0),
             Setting { key: super::LANDSCAPE_SIDE, label: "横屏握持", note: "设备往哪边转", kind: Kind::Choice(LANDSCAPE_SIDE), default: 0.0 },
-            toggle("page_flash", "翻页全屏刷新", "重启后生效", false),
-            toggle("image_page_flash", "载入含插图页时全刷", "", false),
-            step("full_refresh_every", "残影清理间隔 (屏)", "重启后生效", 2.0, 12.0, 1.0, 0, 6.0),
+            toggle("page_flash", "翻页全屏刷新", "", false),
+            toggle("chapter_start_flash", "章首时全刷", "进入每章第一页时", true),
+            toggle("image_page_flash", "插图页自动全刷", "进入或退出插图页时", false),
+            step("full_refresh_every", "残影清理间隔 (屏)", "0 为关闭", 0.0, 30.0, 1.0, 0, 6.0),
             toggle("sleep_cover", "休眠显示封面", "重启后生效", false),
             toggle(super::tips::CONFIG_ENABLED, "操作提示", "第一次进入页面时弹出", true),
         ],
@@ -198,13 +199,18 @@ impl Page<KinNovel> for SettingsPage {
         widgets::segmented(&mut ink, frame, cx.hits, &theme, &m, seg, &names, self.group, GROUP_BASE);
         y = seg.bottom() + side / 2;
 
-        let row_h = (m.touch as f32 * 1.15) as i32;
+        let count = GROUPS[self.group].1.len().max(1) as i32;
+        let max_row = ((cx.height as i32 - y - side / 3) / count).max(m.touch as i32);
+        let row_h = ((m.touch as f32 * 1.15) as i32).min(max_row);
         let btn = m.touch as i32;
+        let step_w = btn * 3 / 4;
+        let step_h = btn * 2 / 3;
+        let value_w = (m.body * 2.4) as i32;
         for (i, s) in GROUPS[self.group].1.iter().enumerate() {
             let s = &for_screen(s, cx.app);
             let r = Rect::new(0, y, cx.width, row_h as u32);
             let ctrl_x = match s.kind {
-                Kind::Step { .. } => cx.width as i32 - side - btn * 2 - (m.body * 2.6) as i32,
+                Kind::Step { .. } => cx.width as i32 - side - step_w * 2 - value_w,
                 _ => cx.width as i32 - side - btn * 2,
             };
             let label_y = r.y + (row_h - (m.body * 1.25) as i32) / 2;
@@ -225,16 +231,24 @@ impl Page<KinNovel> for SettingsPage {
             };
             match s.kind {
                 Kind::Step { min, max, decimals, .. } => {
-                    let plus = Rect::new(cx.width as i32 - side - btn, r.y + (row_h - btn) / 2, btn as u32, btn as u32);
-                    let value_w = (m.body * 2.6) as i32;
+                    let btn_y = r.y + (row_h - step_h) / 2;
+                    let plus = Rect::new(cx.width as i32 - side - step_w, btn_y, step_w as u32, step_h as u32);
                     let value_r = Rect::new(plus.x - value_w, r.y, value_w as u32, row_h as u32);
-                    let minus = Rect::new(value_r.x - btn, plus.y, btn as u32, btn as u32);
+                    let minus = Rect::new(value_r.x - step_w, btn_y, step_w as u32, step_h as u32);
                     let style = |enabled: bool| if enabled { ButtonStyle::Secondary } else { ButtonStyle::Disabled };
                     widgets::button(&mut ink, frame, &theme, &m, minus, "－", style(v > min));
-                    ink.text_centered(frame, value_r, &format!("{v:.decimals$}"), m.body, theme.foreground);
+                    let value_text = if s.key == "full_refresh_every" && v == 0.0 {
+                        "关".to_string()
+                    } else {
+                        format!("{v:.decimals$}")
+                    };
+                    ink.text_centered(frame, value_r, &value_text, m.body, theme.foreground);
                     widgets::button(&mut ink, frame, &theme, &m, plus, "＋", style(v < max));
-                    cx.hits.add(id(0), minus).rounded(m.radius).enabled(v > min);
-                    cx.hits.add(id(1), plus).rounded(m.radius).enabled(v < max);
+                    let pad_x = (btn - step_w).max(0) / 2;
+                    let minus_hit = Rect::new(minus.x - pad_x, r.y, btn as u32, row_h as u32);
+                    let plus_hit = Rect::new(plus.x - pad_x, r.y, (btn + side / 2) as u32, row_h as u32);
+                    cx.hits.add(id(0), minus_hit).feedback_shape(minus, m.radius).enabled(v > min);
+                    cx.hits.add(id(1), plus_hit).feedback_shape(plus, m.radius).enabled(v < max);
                 }
                 Kind::Toggle { .. } => {
                     let on = v != 0.0;

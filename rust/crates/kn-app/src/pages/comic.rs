@@ -132,10 +132,10 @@ fn open_chapter(
         }
         match comic::fetch_batch(paths, net, chapter_id, Manifest::batch_start(page), 0) {
             Ok((m, _)) => manifest = m,
-            Err(e) => eprintln!("[comic] 第 {} 页所在批次: {e}", page + 1),
+            Err(e) => log::warn!("[comic] 第 {} 页所在批次: {e}", page + 1),
         }
     }
-    eprintln!("[comic] 打开 {book_id}/{chapter_id}: {} 页, 第 {} 页, {} ms", manifest.total(), page + 1, started.elapsed().as_millis());
+    log::info!("[comic] 打开 {book_id}/{chapter_id}: {} 页, 第 {} 页, {} ms", manifest.total(), page + 1, started.elapsed().as_millis());
     Some(Ok(Loaded { book, manifest, page }))
 }
 
@@ -340,9 +340,7 @@ impl ComicReaderPage {
                 None => Ok(None),
                 Some(cached) => cached.decode(Some((w, h))).map(|img| Some(img.fit_within(w, h).dithered())).map_err(|e| e.to_string()),
             });
-            if crate::debug() {
-                eprintln!("[comic] 第 {} 页解码 {} ms", index + 1, started.elapsed().as_millis());
-            }
+            log::debug!("[comic] 第 {} 页解码 {} ms", index + 1, started.elapsed().as_millis());
             PageLoaded { chapter_id, index, size: (w, h), cancelled: false, result }
         });
     }
@@ -371,7 +369,7 @@ impl ComicReaderPage {
                 let cached = comic::page_bytes(&paths, net.as_ref(), url, comic::request_height(url, w, h, high)).ok()??;
                 cached.decode(Some((w, h))).ok().map(|img| img.fit_within(w, h).dithered())
             });
-            eprintln!("[comic] 预取下一话 {}: 清单 {}, 第一页 {}, {} ms", next.id, manifest.is_some(), first.is_some(), started.elapsed().as_millis());
+            log::debug!("[comic] 预取下一话 {}: 清单 {}, 第一页 {}, {} ms", next.id, manifest.is_some(), first.is_some(), started.elapsed().as_millis());
             NextPrefetched { chapter_id: next.id, size: (w, h), manifest, first }
         });
     }
@@ -409,7 +407,7 @@ impl ComicReaderPage {
                 }
             }
             Err(e) => {
-                eprintln!("[comic] 地址批次 {}: {e}", b.skip);
+                log::warn!("[comic] 地址批次 {}: {e}", b.skip);
                 for i in range.clone() {
                     self.slots.entry(i).or_insert_with(|| Slot::Failed(e.clone()));
                 }
@@ -441,7 +439,7 @@ impl ComicReaderPage {
             Ok(Some(img)) => Slot::Ready(img),
             Ok(None) => Slot::Missing,
             Err(e) => {
-                eprintln!("[comic] 第 {} 页: {e}", p.index + 1);
+                log::warn!("[comic] 第 {} 页: {e}", p.index + 1);
                 Slot::Failed(e)
             }
         };
@@ -561,7 +559,7 @@ impl ComicReaderPage {
         let now = store::unix_now();
         let progress = ComicProgress { chapter_id: self.chapter_id, page: self.page, total: self.total(), time: now };
         if let Err(e) = comic::save_progress(&cx.app.paths, self.book_id, &progress) {
-            eprintln!("[comic] 进度保存失败: {e}");
+            log::warn!("[comic] 进度保存失败: {e}");
         }
         let sort_num = match self.manifest.sort_num {
             n if n > 0 => n,
@@ -580,7 +578,7 @@ impl ComicReaderPage {
             cover: crate::sleep::known_cover(self.book_id).unwrap_or_default(),
         };
         if let Err(e) = store::save_last_read(&cx.app.paths, &last) {
-            eprintln!("[comic] 最近阅读保存失败: {e}");
+            log::warn!("[comic] 最近阅读保存失败: {e}");
         }
     }
 
@@ -777,7 +775,7 @@ impl Page<KinNovel> for ComicReaderPage {
         let seeded = self.entry == Entry::First && self.manifest.total() > 0 && matches!(self.slots.get(&0), Some(Slot::Ready(_)));
         if let Some(book) = seeded.then(|| ComicBook::load(&cx.app.paths, self.book_id)).flatten() {
             let manifest = std::mem::take(&mut self.manifest);
-            eprintln!("[comic] 打开 {}/{}: {} 页, 预取的第一页", self.book_id, self.chapter_id, manifest.total());
+            log::info!("[comic] 打开 {}/{}: {} 页, 预取的第一页", self.book_id, self.chapter_id, manifest.total());
             self.on_loaded(cx, Loaded { book: Some(book), manifest, page: 0 });
             return;
         }

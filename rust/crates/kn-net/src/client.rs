@@ -836,11 +836,11 @@ impl Client {
         let mut rejected = false;
         state.ok = match self.login_inner(&email, &hash, true, generation) {
             Ok(_) => {
-                eprintln!("[net] 登录已失效, 已用保存的账号重新登录");
+                log::info!("[net] 登录已失效, 已用保存的账号重新登录");
                 true
             }
             Err(e) => {
-                eprintln!("[net] 自动重新登录失败: {e}");
+                log::warn!("[net] 自动重新登录失败: {e}");
                 // 账号或密码不对了 (例如在网站上改了密码): 再试也没用
                 rejected = matches!(e, NetError::Auth(_));
                 false
@@ -1022,12 +1022,12 @@ impl Client {
             let params = json!({"Bid": next.book_id, "Cid": next.chapter_id, "XPath": xp});
             match net.invoke_direct("SaveReadPosition", params, next.priority, next.generation) {
                 Ok(_) => net.0.positions.lock().unwrap().last = Some((next.generation, next.book_id, next.chapter_id, next.xpath)),
-                Err(e) => eprintln!("[net] 进度上传失败: {e}"),
+                Err(e) => log::warn!("[net] 进度上传失败: {e}"),
             }
         });
         if let Err(e) = spawned {
             queue.running = false;
-            eprintln!("[net] 无法启动进度上传: {e}");
+            log::warn!("[net] 无法启动进度上传: {e}");
         }
     }
 

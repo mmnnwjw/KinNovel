@@ -37,7 +37,7 @@ pub fn dict() -> &'static Dict {
         let mut out = Vec::with_capacity(1 << 21);
         let mut input = DATA;
         if let Err(e) = brotli_decompressor::BrotliDecompress(&mut input, &mut out) {
-            eprintln!("[ime] 词库解压失败: {e}");
+            log::error!("[ime] 词库解压失败: {e}");
             out.clear();
         }
         Dict::from_text(String::from_utf8(out).unwrap_or_default())

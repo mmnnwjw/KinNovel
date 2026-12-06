@@ -440,7 +440,7 @@ impl SignalRClient {
         {
             Ok(h) => *handle = Some(h),
             Err(e) => {
-                eprintln!("[net] 无法启动保活线程, 不保活: {e}");
+                log::warn!("[net] 无法启动保活线程, 不保活: {e}");
                 *handle = None;
             }
         }

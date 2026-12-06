@@ -52,7 +52,7 @@ impl ServerHealth {
             // 成功, 或服务器能明确应答 (4xx/业务错误): 说明服务器在线
             _ => {
                 if s.failures > 0 {
-                    eprintln!("[net] 服务器已恢复");
+                    log::info!("[net] 服务器已恢复");
                 }
                 *s = State::default();
             }

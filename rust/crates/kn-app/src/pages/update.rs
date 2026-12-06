@@ -70,7 +70,7 @@ impl UpdatePage {
             let result = update::download(&net, &release, |p| poster.post(Progress(p.clone())))
                 .and_then(|zip| update::install(&zip, &release.version, &dir))
                 .map(|n| {
-                    eprintln!("[update] 已安装 {} ({n} 个文件) 到 {}", release.version, dir.display());
+                    log::info!("[update] 已安装 {} ({n} 个文件) 到 {}", release.version, dir.display());
                     release.version.clone()
                 });
             poster.post(Done(result));
@@ -355,7 +355,7 @@ impl Page<KinNovel> for UpdatePage {
                 }
                 State::Installed(_) => {
                     if let Err(e) = std::fs::write(update::RESTART_MARKER, b"1") {
-                        eprintln!("[update] {}: {e}", update::RESTART_MARKER);
+                        log::warn!("[update] {}: {e}", update::RESTART_MARKER);
                     }
                     return Transition::Exit;
                 }
@@ -452,10 +452,10 @@ impl Page<KinNovel> for UninstallPage {
                 let dir = update::program_dir(&cx.app.paths);
                 match std::fs::write(update::UNINSTALL_MARKER, dir.to_string_lossy().as_bytes()) {
                     Ok(()) => {
-                        eprintln!("[uninstall] 退出后删除 {}", dir.display());
+                        log::info!("[uninstall] 退出后删除 {}", dir.display());
                         return Transition::Exit;
                     }
-                    Err(e) => eprintln!("[uninstall] {}: {e}", update::UNINSTALL_MARKER),
+                    Err(e) => log::warn!("[uninstall] {}: {e}", update::UNINSTALL_MARKER),
                 }
             }
             _ => {}

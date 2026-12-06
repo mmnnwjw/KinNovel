@@ -10,6 +10,7 @@ mod api;
 mod comic;
 mod crash;
 mod covers;
+mod logging;
 mod net;
 mod pages;
 mod sleep;
@@ -41,12 +42,6 @@ const SYSTEM_FONTS: &[&str] = &[
 ];
 
 /// 应用全局状态 (只在 UI 线程访问)。页面自己的状态放在各页面结构体里。
-/// `KN_DEBUG=1`: 额外的耗时日志 (与 kn-ui 每帧日志同一开关)。
-pub fn debug() -> bool {
-    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("KN_DEBUG").is_some())
-}
-
 pub struct KinNovel {
     pub paths: Paths,
     pub config: Config,
@@ -135,6 +130,14 @@ impl App for KinNovel {
         self.config.ui_refresh_mode()
     }
 
+    fn full_refresh_every(&self) -> f32 {
+        self.config.float("full_refresh_every", 6.0) as f32
+    }
+
+    fn flash_every_turn(&self) -> bool {
+        self.config.bool("page_flash", false)
+    }
+
     fn screenshot(&mut self, frame: &kn_render::Bitmap) -> Option<String> {
         screenshots::capture(&self.paths, frame)
     }
@@ -157,8 +160,8 @@ impl App for KinNovel {
         }
         cx.spawn_app(move || {
             match net::ensure_login(&net) {
-                Ok(()) => eprintln!("[net] 已登录"),
-                Err(e) => eprintln!("[net] {e}"),
+                Ok(()) => log::info!("[net] 已登录"),
+                Err(e) => log::warn!("[net] {e}"),
             }
             Box::new(|_: &mut KinNovel| {})
         });
@@ -195,7 +198,7 @@ impl App for KinNovel {
         // 保存的账号登录被拒 (密码改了等): 删掉它, 带着邮箱回登录页
         let email = account::load(&self.paths).map(|a| a.email).unwrap_or_default();
         account::clear(&self.paths);
-        eprintln!("[account] 保存的账号登录被拒, 已删除");
+        log::warn!("[account] 保存的账号登录被拒, 已删除");
         kn_ui::Transition::Push(Box::new(pages::login::LoginPage::rejected(&email)))
     }
 
@@ -287,7 +290,7 @@ impl KinNovel {
     /// 登录成功: 保存账号 (密码只存哈希), 之后会话失效时用它自动重新登录。
     pub fn remember_account(&mut self, account: account::Account) {
         if let Err(e) = account::save(&self.paths, &account) {
-            eprintln!("[account] 保存失败: {e}");
+            log::warn!("[account] 保存失败: {e}");
         }
         self.net_client.set_account(Some((account.email, account.password_hash)));
         // 换了账号: 书架不能沿用上一个账号的
@@ -300,7 +303,7 @@ impl KinNovel {
         api::forget_shelf();
         account::clear(&self.paths);
         if let Err(e) = self.net_client.logout() {
-            eprintln!("[account] 清除会话失败: {e}");
+            log::warn!("[account] 清除会话失败: {e}");
         }
     }
 
@@ -329,7 +332,7 @@ fn load_ui_fonts(fonts: &mut FontStore, config: &Config) -> Vec<FontId> {
     for (name, bytes) in [("symbols", SYMBOL_FONT), ("emoji", EMOJI_FONT)] {
         match fonts.load_bytes(bytes.to_vec()) {
             Ok(id) => chain.push(id),
-            Err(e) => eprintln!("[font] {name}: {e:?}"),
+            Err(e) => log::warn!("[font] {name}: {e:?}"),
         }
     }
     chain
@@ -346,11 +349,11 @@ fn load_ui_font(fonts: &mut FontStore, config: &Config) -> FontId {
         if Path::new(&path).exists() {
             match fonts.load_file(&path) {
                 Ok(id) => return id,
-                Err(e) => eprintln!("[font] {}: {:?}", path.display(), e),
+                Err(e) => log::warn!("[font] {}: {:?}", path.display(), e),
             }
         }
     }
-    eprintln!("[font] 找不到系统字体, 设置 KN_FONT 指向一个 TTF");
+    log::error!("[font] 找不到系统字体, 设置 KN_FONT 指向一个 TTF");
     std::process::exit(2);
 }
 
@@ -448,14 +451,14 @@ fn preview(args: &[String]) {
 }
 
 fn main() {
+    logging::init();
     let args: Vec<String> = std::env::args().collect();
-    eprintln!("kinnovel {}", env!("CARGO_PKG_VERSION"));
     #[cfg(target_os = "linux")]
     if args.len() == 3 && matches!(args[1].as_str(), "--hide-titlebar" | "--restore-titlebar") {
         let path = std::path::Path::new(&args[2]);
         let result = if args[1] == "--hide-titlebar" { kn_platform::titlebar::hide(path) } else { kn_platform::titlebar::restore(path) };
         if let Err(e) = result {
-            eprintln!("[titlebar] {} failed: {e}", args[1]);
+            log::error!("[titlebar] {} failed: {e}", args[1]);
             std::process::exit(1);
         }
         return;
@@ -473,10 +476,10 @@ fn main() {
     if args.len() >= 2 && args[1] == "--refresh-display" {
         // 启动脚本恢复框架后调用, 只刷新原生画面, 不改帧缓冲内容或驱动全局状态。
         if let Err(e) = kn_platform::display::refresh_system_screen() {
-            eprintln!("[display] 刷新原生画面失败: {e}");
+            log::error!("[display] 刷新原生画面失败: {e}");
             std::process::exit(1);
         }
-        eprintln!("[display] 已刷新原生画面");
+        log::info!("[display] 已刷新原生画面");
         return;
     }
     if args.len() >= 3 && args[1] == "--preview" {
@@ -513,6 +516,7 @@ fn run_device(start: StartMode) {
     use kn_platform::{Display, FbinkDisplay, GestureConfig, InputReader, PowerMonitor};
     use kn_ui::{RefreshPolicy, RefreshScheduler};
 
+    log::info!("kinnovel {}", env!("CARGO_PKG_VERSION"));
     let paths = Paths::from_env();
     crash::install_panic_hook(&paths);
     let crash_notice = crash::take_crash_notice(&paths);
@@ -520,7 +524,7 @@ fn run_device(start: StartMode) {
     update::recover_install(&update::program_dir(&paths));
     let mut display = FbinkDisplay::open().expect("FBInk 初始化失败");
     let info = display.info().clone();
-    eprintln!(
+    log::info!(
         "[device] {} ({}, id {:#x}) {}x{} {} ppi, {} bpp, stride={} mtk={} reagl={} touch swap={} mirror={}/{}",
         info.device_name,
         info.device_codename,
@@ -546,7 +550,7 @@ fn run_device(start: StartMode) {
     let upside_down = gsensor && kn_platform::input::startup_upside_down(&info.device_name, &orientation);
     if gsensor {
         let fb_upside_down = upside_down && test_gsensor.as_deref() != Some("flip");
-        eprintln!("[device] gsensor: upside_down={upside_down} fb_upside_down={fb_upside_down} (fb rota {})", info.fb_rota);
+        log::debug!("[device] gsensor: upside_down={upside_down} fb_upside_down={fb_upside_down} (fb rota {})", info.fb_rota);
         display.assume_fb_upside_down(fb_upside_down);
         display.set_rotation(kn_platform::Rotation::new(if upside_down { 2 } else { 0 }));
     }
@@ -554,7 +558,7 @@ fn run_device(start: StartMode) {
     let started = std::time::Instant::now();
     let full = kn_render::Rect::new(0, 0, info.width, info.height);
     if let Err(e) = display.present(&splash::render(info.width, info.height), &kn_platform::RefreshRequest { rect: full, waveform: kn_platform::Waveform::Gc16, flash: true, swipe: None }) {
-        eprintln!("[splash] {e}");
+        log::warn!("[splash] {e}");
     }
     account::migrate_legacy_config(&paths);
     let config = Config::load(paths.settings_file());
@@ -574,7 +578,7 @@ fn run_device(start: StartMode) {
     std::thread::spawn(move || {
         let removed = store::prune_cache(&prune_paths, limit_mb, comic_mb);
         if removed > 0 {
-            eprintln!("[cache] 清理 {} KB", removed / 1024);
+            log::info!("[cache] 清理 {} KB", removed / 1024);
         }
     });
     let light = kn_platform::Frontlight::detect(info.caps);
@@ -601,9 +605,9 @@ fn run_device(start: StartMode) {
     }
     let power = PowerMonitor::start();
     let scheduler = RefreshScheduler::new(info.width, info.height, policy);
-    eprintln!("[splash] 启动画面之后的初始化 {} ms", started.elapsed().as_millis());
+    log::info!("[splash] 启动画面之后的初始化 {} ms", started.elapsed().as_millis());
     if let Err(e) = kn_ui::run(app, Box::new(display), fonts, input, power, scheduler) {
-        eprintln!("[main] {}", e);
+        log::error!("[main] {}", e);
         std::process::exit(1);
     }
 }

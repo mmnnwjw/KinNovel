@@ -86,7 +86,7 @@ impl StoragePage {
                 for d in dirs(&paths, k) {
                     if let Err(e) = std::fs::remove_dir_all(&d) {
                         if e.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!("[storage] 清理 {} 失败: {e}", d.display());
+                            log::warn!("[storage] 清理 {} 失败: {e}", d.display());
                         }
                     }
                 }
@@ -110,7 +110,7 @@ impl Page<KinNovel> for StoragePage {
             Ok(s) => s.0,
             Err(other) => match other.downcast::<Cleared>() {
                 Ok(c) => {
-                    eprintln!("[storage] 已清理");
+                    log::info!("[storage] 已清理");
                     c.0
                 }
                 Err(_) => return,

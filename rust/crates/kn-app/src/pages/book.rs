@@ -146,7 +146,7 @@ impl Page<KinNovel> for BookDetailPage {
                         self.shelf_error = false;
                     }
                     Err(e) => {
-                        eprintln!("[book] 书架: {e}");
+                        log::warn!("[book] 书架: {e}");
                         self.shelf_error = true;
                     }
                 }
@@ -524,7 +524,7 @@ impl Page<KinNovel> for CatalogPage {
             let path = cx.app.paths.cache_dir().join("fonts").join(&b.font);
             match store::load_chapter_font(&path).and_then(|bytes| cx.fonts.load_bytes(bytes).map_err(|e| format!("{e:?}"))) {
                 Ok(id) => self.fonts.push((b.font.clone(), id, true)),
-                Err(e) => eprintln!("[catalog] 书签字体 {}: {e}", b.font),
+                Err(e) => log::warn!("[catalog] 书签字体 {}: {e}", b.font),
             }
         }
     }
@@ -611,7 +611,7 @@ impl Page<KinNovel> for CatalogPage {
                         if index < self.bookmarks.len() {
                             self.bookmarks.remove(index);
                             if let Err(e) = userdata::save_bookmarks(&cx.app.paths, self.book_id, &self.bookmarks) {
-                                eprintln!("[catalog] 书签保存失败: {e}");
+                                log::warn!("[catalog] 书签保存失败: {e}");
                             }
                         }
                         self.confirm_delete = None;

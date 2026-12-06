@@ -270,7 +270,6 @@ pub struct FbinkDisplay {
     fb_inverted: bool,
     /// 启动时的硬件反色状态 (退出 / 崩溃后恢复, 见 [`restore_after_crash`])
     orig_inverted: bool,
-    debug: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -369,7 +368,6 @@ impl FbinkDisplay {
             hw_night: state.inverted_grayscale != 0,
             orig_inverted: state.inverted_grayscale != 0,
             fb_inverted: false,
-            debug: std::env::var_os("KN_DEBUG").is_some(),
         })
     }
 
@@ -424,8 +422,10 @@ impl FbinkDisplay {
         let started = std::time::Instant::now();
         let rc = unsafe { crate::ffi::shim_wait_for_complete(self.fbfd, marker) };
         self.inflight.retain(|u| u.marker != marker);
-        if self.debug || rc < 0 {
-            eprintln!("[epdc] wait {why} #{marker}: {:.1} ms, rc={rc}", started.elapsed().as_secs_f32() * 1e3);
+        if rc < 0 {
+            log::warn!("[epdc] wait {why} #{marker}: {:.1} ms, rc={rc}", started.elapsed().as_secs_f32() * 1e3);
+        } else {
+            log::debug!("[epdc] wait {why} #{marker}: {:.1} ms, rc={rc}", started.elapsed().as_secs_f32() * 1e3);
         }
     }
 
@@ -434,8 +434,8 @@ impl FbinkDisplay {
         let now = std::time::Instant::now();
         self.inflight.retain(|u| {
             let keep = now.duration_since(u.at) < INFLIGHT_MAX;
-            if !keep && self.debug {
-                eprintln!("[epdc] expire #{} (completion unknown)", u.marker);
+            if !keep {
+                log::debug!("[epdc] expire #{} (completion unknown)", u.marker);
             }
             keep
         });
@@ -506,7 +506,7 @@ pub fn restore_after_crash() {
         let rc = ffi::shim_set_hw_night(fd, (orig.trim() == "1") as i32);
         ffi::shim_mtk_toggle_auto_reagl(fd, 1);
         ffi::shim_fbink_close(fd);
-        eprintln!("[display] 已恢复硬件反色 = {} (rc {rc})", orig.trim());
+        log::info!("[display] 已恢复硬件反色 = {} (rc {rc})", orig.trim());
     }
 }
 
@@ -677,8 +677,8 @@ impl Display for FbinkDisplay {
                 is_animated,
             )
         };
-        if self.debug {
-            eprintln!(
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
                 "[epdc] request {:?}; FBInk config selector={} full={} animated={} rect={:?}, rc={} (valid animation -> AUTO/PARTIAL; physical AUTO waveform unknown)",
                 req, if is_animated != 0 { ffi::WFM_AUTO } else { wfm }, full && is_animated == 0, is_animated, rect, rc
             );
@@ -688,9 +688,7 @@ impl Display for FbinkDisplay {
         }
         // 返回内核实际的 marker, wait_complete 才能真正等到这次刷新完成
         let marker = unsafe { ffi::shim_get_last_marker() };
-        if self.debug {
-            eprintln!("[epdc] submitted #{marker}");
-        }
+        log::debug!("[epdc] submitted #{marker}");
         self.next_marker = marker;
         // KOReader 在 FULL 刷新提交后就地等它完成。我们一帧里常有几块不相交的区域闪刷 (清深色块),
         // 就地等会让它们排队 (关弹窗 0.74 s、打开书 1.2 s); 只记下来, 之后重叠的刷新 (含按下反馈) 再等。
@@ -754,8 +752,10 @@ impl Display for FbinkDisplay {
         // 先记下启动时的状态: 程序崩溃 (panic = abort, Drop 不会跑) 后启动脚本据此恢复
         let _ = std::fs::write(RESTORE_FILE, if self.orig_inverted { "1" } else { "0" });
         let rc = unsafe { crate::ffi::shim_set_hw_night(self.fbfd, night as i32) };
-        if self.debug {
-            eprintln!("[epdc] 硬件夜间模式 {night}: rc {rc}");
+        if rc < 0 {
+            log::warn!("[epdc] 硬件夜间模式 {night}: rc {rc}");
+        } else {
+            log::debug!("[epdc] 硬件夜间模式 {night}: rc {rc}");
         }
         if rc >= 0 {
             self.hw_night = night;

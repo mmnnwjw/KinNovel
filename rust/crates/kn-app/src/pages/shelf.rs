@@ -334,7 +334,9 @@ impl Page<KinNovel> for ShelfPage {
             let bottom = cx.height as i32 - m.tab_bar_h() as i32 - m.margin as i32 / 2;
             widgets::toast(&mut ink, frame, &theme, &m, text, bottom);
         }
-        super::tips::show(cx, frame, &super::tips::SHELF, self.showing_cloud(cx) && matches!(self.cloud, Some(Ok(_))) && self.menu.is_none() && self.confirm.is_none());
+        let no_modal = self.menu.is_none() && self.confirm.is_none();
+        super::tips::show(cx, frame, &super::tips::SHELF, self.showing_cloud(cx) && matches!(self.cloud, Some(Ok(_))) && no_modal);
+        super::tips::show(cx, frame, &super::tips::SHORTCUTS, self.data.is_some() && no_modal);
     }
 
     fn on_timer(&mut self, cx: &mut Cx<KinNovel>, token: u32) {
@@ -344,7 +346,7 @@ impl Page<KinNovel> for ShelfPage {
     }
 
     fn on_input(&mut self, cx: &mut Cx<KinNovel>, event: &InputEvent) -> Transition<KinNovel> {
-        if super::tips::input(cx, event, &super::tips::SHELF) {
+        if super::tips::input(cx, event, &super::tips::SHELF) || super::tips::input(cx, event, &super::tips::SHORTCUTS) {
             return Transition::None;
         }
         let InputEvent::Gesture(g) = event else { return Transition::None };

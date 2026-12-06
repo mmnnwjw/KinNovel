@@ -18,11 +18,11 @@ BIN_SRC="$SCRIPT_DIR/kinnovel"
 BIN_RUN="/tmp/kinnovel-bin"
 
 mkdir -p "$LOG_DIR" 2>/dev/null || true
-log() { echo "[launcher] $*" >> "$LOG_FILE"; }
+log() { printf '%s [I] [launcher] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"; }
 
-# 日志超过 1 MB 时只保留后 512 KB
-if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 1048576 ]; then
-  tail -c 524288 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+# 日志超过 512 KB 时轮转为 kinnovel.log.1 (最多保留两份, 总计 <= 1 MB, 避免截断 UTF-8)
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 524288 ]; then
+  mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || : > "$LOG_FILE"
 fi
 
 lock_owner_alive() {
@@ -83,7 +83,7 @@ CLEANED=0
 
 restore_screensaver() {
   [ -n "$SCREENSAVER_MODULE" ] || return 0
-  if lipc-set-prop com.lab126.blanket load "$SCREENSAVER_MODULE" >> "$LOG_FILE" 2>&1; then
+  if lipc-set-prop com.lab126.blanket load "$SCREENSAVER_MODULE" >/dev/null 2>&1; then
     log "restored $SCREENSAVER_MODULE"
     SCREENSAVER_MODULE=
   else
@@ -102,16 +102,16 @@ on_exit() {
   fi
   resume_fb_users
   if [ "$PILLOW_DISABLED" = 1 ]; then
-    lipc-set-prop com.lab126.pillow disableEnablePillow enable >> "$LOG_FILE" 2>&1 || log "cannot enable pillow"
+    lipc-set-prop com.lab126.pillow disableEnablePillow enable >/dev/null 2>&1 || log "cannot enable pillow"
   elif [ "$PILLOW_DISABLED" = 2 ]; then
-    lipc-set-prop com.lab126.pillow interrogatePillow '{"pillowId":"default_status_bar","function":"nativeBridge.showMe();"}' >> "$LOG_FILE" 2>&1 || log "cannot show status bar"
+    lipc-set-prop com.lab126.pillow interrogatePillow '{"pillowId":"default_status_bar","function":"nativeBridge.showMe();"}' >/dev/null 2>&1 || log "cannot show status bar"
   fi
   if [ "$STATUSBAR_STOPPED" = 1 ]; then
-    start statusbar >> "$LOG_FILE" 2>&1 || log "cannot start statusbar"
+    start statusbar >/dev/null 2>&1 || log "cannot start statusbar"
   fi
   restore_screensaver
   # 主页可能已经在前台, start 不一定重绘; 等它处理请求后显式刷新当前帧缓冲。
-  lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home >> "$LOG_FILE" 2>&1 || log "cannot start home"
+  lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home >/dev/null 2>&1 || log "cannot start home"
   if [ -f "$TITLEBAR_STATE" ] && [ -f "$BIN_RUN" ]; then
     "$BIN_RUN" --restore-titlebar "$TITLEBAR_STATE" >> "$LOG_FILE" 2>&1 || log "cannot restore title bar"
   fi
@@ -147,7 +147,7 @@ if grep -q '"sleep_cover": *true' "$SETTINGS_DIR/data/settings.json" "$SETTINGS_
     *screensaver*) SCREENSAVER_MODULE=screensaver ;;
   esac
   if [ -n "$SCREENSAVER_MODULE" ]; then
-    if lipc-set-prop com.lab126.blanket unload "$SCREENSAVER_MODULE" >> "$LOG_FILE" 2>&1; then
+    if lipc-set-prop com.lab126.blanket unload "$SCREENSAVER_MODULE" >/dev/null 2>&1; then
       SLEEP_COVER=1
       log "unloaded $SCREENSAVER_MODULE"
     else
@@ -161,13 +161,13 @@ if [ "$SLEEP_COVER" = 1 ]; then
   # 5.6.5 以前使用隐藏接口, 新固件才需要停用整个 pillow; 版本未知时沿用停用方式。
   FW_VERSION=$(awk '/^Kindle 5[.]/ { split($2, v, "."); print v[1]*1000000+v[2]*1000+v[3]; exit }' /etc/prettyversion.txt 2>/dev/null)
   if [ -n "$FW_VERSION" ] && [ "$FW_VERSION" -lt 5006005 ]; then
-    if lipc-set-prop com.lab126.pillow interrogatePillow '{"pillowId":"default_status_bar","function":"nativeBridge.hideMe();"}' >> "$LOG_FILE" 2>&1; then
+    if lipc-set-prop com.lab126.pillow interrogatePillow '{"pillowId":"default_status_bar","function":"nativeBridge.hideMe();"}' >/dev/null 2>&1; then
       PILLOW_DISABLED=2
     else
       log "cannot hide status bar"
     fi
   else
-    if lipc-set-prop com.lab126.pillow disableEnablePillow disable >> "$LOG_FILE" 2>&1; then
+    if lipc-set-prop com.lab126.pillow disableEnablePillow disable >/dev/null 2>&1; then
       PILLOW_DISABLED=1
     else
       log "cannot disable pillow"
@@ -175,7 +175,7 @@ if [ "$SLEEP_COVER" = 1 ]; then
   fi
   # 新固件把状态栏拆成独立作业, 停用 pillow 不会停止它 (同 KOReader)。只恢复本次停掉的作业。
   if [ -f /etc/upstart/statusbar.conf ] && initctl status statusbar 2>/dev/null | grep -q 'start/running'; then
-    if stop statusbar >> "$LOG_FILE" 2>&1; then
+    if stop statusbar >/dev/null 2>&1; then
       STATUSBAR_STOPPED=1
     else
       log "cannot stop statusbar"

@@ -246,7 +246,7 @@ impl Config {
         }
         if let Ok(text) = serde_json::to_string_pretty(&self.data) {
             if let Err(e) = atomic_write(&self.path, text.as_bytes()) {
-                eprintln!("[config] 保存失败: {e}");
+                log::warn!("[config] 保存失败: {e}");
             }
         }
     }
@@ -409,7 +409,7 @@ pub fn load_chapter_font(file: &Path) -> Result<Vec<u8>, String> {
             return Ok(bytes);
         }
         // 半截的旁路缓存: 删掉, 从 WOFF2 重新解码
-        eprintln!("[font] 解码缓存 {} 不完整, 重新解码", sidecar.display());
+        log::warn!("[font] 解码缓存 {} 不完整, 重新解码", sidecar.display());
         let _ = std::fs::remove_file(&sidecar);
     }
     let raw = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -426,7 +426,7 @@ pub fn load_chapter_font(file: &Path) -> Result<Vec<u8>, String> {
             }
         };
         if let Err(e) = cache_write(&sidecar, &ttf) {
-            eprintln!("[font] 无法写入解码缓存 {}: {e}", sidecar.display());
+            log::warn!("[font] 无法写入解码缓存 {}: {e}", sidecar.display());
         }
         Ok(ttf)
     } else if sfnt_complete(&raw) {
@@ -444,7 +444,7 @@ pub fn font_sidecar(file: &Path) -> PathBuf {
 
 /// 删掉章节字体与它的旁路缓存 (字体加载失败时调用)。
 pub fn forget_chapter_font(file: &Path) {
-    eprintln!("[font] 字体缓存 {} 损坏, 删除", file.display());
+    log::warn!("[font] 字体缓存 {} 损坏, 删除", file.display());
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(font_sidecar(file));
 }

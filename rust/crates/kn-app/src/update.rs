@@ -76,7 +76,7 @@ fn load_state(paths: &Paths) -> serde_json::Map<String, Value> {
 
 fn save_state(paths: &Paths, state: &serde_json::Map<String, Value>) {
     if let Err(e) = atomic_write(&paths.update_file(), Value::Object(state.clone()).to_string().as_bytes()) {
-        eprintln!("[update] 无法保存检查结果: {e}");
+        log::warn!("[update] 无法保存检查结果: {e}");
     }
 }
 
@@ -113,10 +113,10 @@ pub fn mark_prompted(paths: &Paths, version: &str) {
 pub fn background_check(paths: &Paths, net: &kn_net::Client) {
     match fetch_latest(net) {
         Ok(release) => {
-            eprintln!("[update] 最新版本 {} (当前 {}, 来自 {})", release.version, env!("CARGO_PKG_VERSION"), release.source);
+            log::info!("[update] 最新版本 {} (当前 {}, 来自 {})", release.version, env!("CARGO_PKG_VERSION"), release.source);
             remember(paths, &release.version);
         }
-        Err(e) => eprintln!("[update] 检查失败: {e}"),
+        Err(e) => log::warn!("[update] 检查失败: {e}"),
     }
 }
 
@@ -286,7 +286,7 @@ fn fetch_latest(net: &kn_net::Client) -> Result<Release, String> {
                 sources.push(name);
             }
             Err(e) => {
-                eprintln!("[update] {name}: {e}");
+                log::warn!("[update] {name}: {e}");
                 errors.push(format!("{name}: {e}"));
             }
         }
@@ -397,16 +397,16 @@ pub fn download(net: &kn_net::Client, release: &Release, mut progress: impl FnMu
                 let actual = sha256_hex(&bytes);
                 match &release.sha256 {
                     Some(expected) if *expected != actual => {
-                        eprintln!("[update] {host}: sha256 不符 ({actual})");
+                        log::warn!("[update] {host}: sha256 不符 ({actual})");
                         errors.push(format!("{host}: 校验不符"));
                     }
                     _ => match check_signature(net, release, &actual) {
                         Ok(()) => {
-                            eprintln!("[update] 从 {host} 下载了 {} 字节, {:.1} 秒, 签名有效", bytes.len(), started.elapsed().as_secs_f32());
+                            log::info!("[update] 从 {host} 下载了 {} 字节, {:.1} 秒, 签名有效", bytes.len(), started.elapsed().as_secs_f32());
                             return Ok(bytes);
                         }
                         Err(e) => {
-                            eprintln!("[update] {host}: 安装包签名无效 ({e})");
+                            log::warn!("[update] {host}: 安装包签名无效 ({e})");
                             errors.push(format!("{host}: 签名无效"));
                         }
                     },
@@ -414,7 +414,7 @@ pub fn download(net: &kn_net::Client, release: &Release, mut progress: impl FnMu
             }
             Err(e) => {
                 let e = if too_slow { "太慢, 换下一个来源".to_string() } else { e.to_string() };
-                eprintln!("[update] {host}: {e}");
+                log::warn!("[update] {host}: {e}");
                 errors.push(format!("{host}: {e}"));
             }
         }
@@ -639,7 +639,7 @@ fn replace_files(files: &[(String, Vec<u8>)], dir: &Path, fault: Fault) -> Resul
     match result {
         Err(e) if matches!(fault, Fault::CrashAt(_)) => Err(e),
         Err(e) => {
-            eprintln!("[update] 安装失败, 恢复旧版本: {e}");
+            log::error!("[update] 安装失败, 恢复旧版本: {e}");
             recover_install(dir);
             Err(e)
         }
@@ -659,7 +659,7 @@ pub fn recover_install(dir: &Path) {
         return;
     };
     if phase != Phase::Done {
-        eprintln!("[update] 上次安装没有完成 ({}), 恢复旧版本", phase.name());
+        log::warn!("[update] 上次安装没有完成 ({}), 恢复旧版本", phase.name());
     }
     // 有文件改不回去时留着它的备份和安装记录, 下次启动再试
     let mut stuck = false;
@@ -672,7 +672,7 @@ pub fn recover_install(dir: &Path) {
             if *existed {
                 if old.exists() {
                     if let Err(e) = std::fs::rename(&old, &target) {
-                        eprintln!("[update] 无法恢复 {}: {e}", target.display());
+                        log::error!("[update] 无法恢复 {}: {e}", target.display());
                         stuck = true;
                         continue;
                     }

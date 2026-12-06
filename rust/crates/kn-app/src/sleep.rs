@@ -105,13 +105,13 @@ pub fn on_book_opened(paths: &Paths, net: Option<kn_net::Client>, book_id: i64, 
     };
     if saved(paths).as_ref() != Some(&(book_id, url.clone())) {
         if let Err(e) = atomic_write(&cover_file(paths), json!({"book_id": book_id, "url": url}).to_string().as_bytes()) {
-            eprintln!("[sleep] 无法保存封面地址: {e}");
+            log::warn!("[sleep] 无法保存封面地址: {e}");
         }
     }
     let paths = paths.clone();
     std::thread::spawn(move || {
         if let Err(e) = crate::net::image_bytes(&paths, net.as_ref(), &url, cover_height(screen_h)) {
-            eprintln!("[sleep] 封面下载失败: {e}");
+            log::warn!("[sleep] 封面下载失败: {e}");
         }
     });
 }

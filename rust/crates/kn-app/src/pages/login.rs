@@ -260,7 +260,7 @@ impl Page<KinNovel> for LoginPage {
             self.logging_in = false;
             match done.0 {
                 Ok(account) => {
-                    eprintln!("[account] 已登录");
+                    log::info!("[account] 已登录");
                     cx.app.remember_account(account);
                     self.finish(cx);
                 }

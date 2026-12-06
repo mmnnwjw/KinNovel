@@ -103,7 +103,7 @@ pub fn migrate_legacy_config(paths: &Paths) -> bool {
     let password = text("account_password");
     if !email.is_empty() && !password.is_empty() && load(paths).is_none() {
         if let Err(e) = save(paths, &Account { email, password_hash: kn_net::password_hash(&password) }) {
-            eprintln!("[config] 保存账号失败: {e}");
+            log::warn!("[config] 保存账号失败: {e}");
             return false;
         }
     }
@@ -113,14 +113,14 @@ pub fn migrate_legacy_config(paths: &Paths) -> bool {
         .collect();
     let text = serde_json::to_string_pretty(&Value::Object(settings)).unwrap_or_else(|_| "{}".into());
     if let Err(e) = atomic_write(&paths.settings_file(), text.as_bytes()) {
-        eprintln!("[config] 迁移设置失败: {e}");
+        log::warn!("[config] 迁移设置失败: {e}");
         return false;
     }
     // 旧文件里有明文密码, 迁移成功后删除
     if let Err(e) = std::fs::remove_file(&legacy) {
-        eprintln!("[config] 删除 {} 失败: {e}", legacy.display());
+        log::warn!("[config] 删除 {} 失败: {e}", legacy.display());
     }
-    eprintln!("[config] 已把 bin/config.json 迁移到 data/");
+    log::info!("[config] 已把 bin/config.json 迁移到 data/");
     true
 }
 

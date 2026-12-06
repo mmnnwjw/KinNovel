@@ -152,7 +152,7 @@ fn with<R>(paths: &Paths, f: impl FnOnce(&mut Stats) -> R) -> R {
 fn flush(paths: &Paths) {
     let text = with(paths, |s| s.to_json().to_string());
     if let Err(e) = atomic_write(&paths.stats_file(), text.as_bytes()) {
-        eprintln!("[stats] 保存失败: {e}");
+        log::warn!("[stats] 保存失败: {e}");
     }
 }
 

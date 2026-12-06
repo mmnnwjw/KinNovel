@@ -76,7 +76,7 @@ impl CoverCache {
             Ok(Some(bmp)) => Slot::Ready(bmp),
             Ok(None) => Slot::Missing,
             Err(e) => {
-                eprintln!("[cover] {}: {e}", loaded.key.0);
+                log::warn!("[cover] {}: {e}", loaded.key.0);
                 Slot::Failed(Instant::now())
             }
         };

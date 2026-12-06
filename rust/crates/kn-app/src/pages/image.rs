@@ -295,7 +295,7 @@ impl Page<KinNovel> for ImagePage {
             }
             (true, Ok(None)) => self.original = Original::Unavailable(LoadFailure::Other("离线，原图未缓存".into())),
             (true, Err(e)) => {
-                eprintln!("[image] 原图 {}: {}", self.url, e.message());
+                log::warn!("[image] 原图 {}: {}", self.url, e.message());
                 self.original = Original::Unavailable(e);
                 self.toolbar = true;
             }

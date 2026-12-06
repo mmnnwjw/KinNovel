@@ -82,6 +82,16 @@ pub const IMAGE: Tip = Tip {
     lines: &["用底部的 ＋ － 放大缩小，放大后上下左右滑动查看其它部分。", "「原图」下载未压缩的图片。", "轻触图片显示 / 隐藏工具栏。"],
 };
 
+pub const SHORTCUTS: Tip = Tip {
+    key: "shortcuts",
+    title: "快捷操作",
+    lines: &[
+        "长按屏幕左上角：截取当前画面，保存到应用目录 screenshots/。",
+        "长按屏幕右下角：立即全屏刷新一次，手动清理残影。",
+        "这两个角落手势在任意页面都可用，横屏或倒拿时会自动对应当前画面方向。",
+    ],
+};
+
 /// 这个提示现在该不该弹: 设置里开着、没点过「我知道了」、这次运行也没点过「感觉会忘记」。
 fn pending(app: &KinNovel, key: &str) -> bool {
     app.config.bool(CONFIG_ENABLED, true) && !app.tips_later.contains(key) && !app.config.strings(CONFIG_SEEN).iter().any(|k| k == key)
@@ -89,7 +99,7 @@ fn pending(app: &KinNovel, key: &str) -> bool {
 
 /// 在 `render` 最后调用: `when` 为真且该弹时弹出, 弹出中的这个提示画在最上层。
 pub fn show(cx: &mut Cx<KinNovel>, frame: &mut Bitmap, tip: &'static Tip, when: bool) {
-    if when && cx.app.tip_open != Some(tip.key) && pending(cx.app, tip.key) {
+    if when && cx.app.tip_open.is_none() && pending(cx.app, tip.key) {
         cx.app.tip_open = Some(tip.key);
     }
     if cx.app.tip_open == Some(tip.key) {
