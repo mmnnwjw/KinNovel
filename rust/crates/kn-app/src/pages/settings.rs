@@ -45,6 +45,7 @@ const COMIC_QUALITY: &[(&str, &str)] = &[("high", "高清"), ("standard", "标�
 const ORIENTATION: &[(&str, &str)] = &[("portrait", "竖屏"), ("landscape", "横屏")];
 const LANDSCAPE_SIDE: &[(&str, &str)] = &[("left", "向左转"), ("right", "向右转")];
 const UI_REFRESH: &[(&str, &str)] = &[("smooth", "流畅"), ("classic", "经典")];
+const SLEEP_COVER_STYLE: &[(&str, &str)] = &[("classic", "经典"), ("image", "仅封面图片")];
 /// 漫画分组的下标 (漫画阅读页的 "设置" 直接打开它)。
 const COMIC_GROUP: usize = 3;
 
@@ -76,6 +77,7 @@ const GROUPS: &[(&str, &[Setting])] = &[
             toggle("image_page_flash", "插图页自动全刷", "进入或退出插图页时", false),
             step("full_refresh_every", "残影清理间隔 (屏)", "0 为关闭", 0.0, 30.0, 1.0, 0, 6.0),
             toggle("sleep_cover", "休眠显示封面", "重启后生效", false),
+            Setting { key: crate::sleep::STYLE_KEY, label: "休眠封面风格", note: "开启休眠封面后生效", kind: Kind::Choice(SLEEP_COVER_STYLE), default: 0.0 },
             toggle(super::tips::CONFIG_ENABLED, "操作提示", "第一次进入页面时弹出", true),
         ],
     ),
